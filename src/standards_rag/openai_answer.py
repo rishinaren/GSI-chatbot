@@ -23,6 +23,32 @@ def openai_rewriter_enabled() -> bool:
     return False
 
 
+DEFAULT_CHAT_MODEL = "gpt-6-luna"
+
+# Reasoning-model families reject a custom ``temperature`` and ``max_tokens``; they take
+# ``max_completion_tokens`` (which also covers hidden reasoning) and ``reasoning_effort``.
+_REASONING_MODEL_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+
+
+def _chat_model() -> str:
+    return os.getenv("OPENAI_CHAT_MODEL", DEFAULT_CHAT_MODEL).strip() or DEFAULT_CHAT_MODEL
+
+
+def _completion_options(model: str, *, temperature: float, max_tokens: int | None = None) -> dict[str, Any]:
+    """Sampling options that the given model accepts."""
+    if not model.lower().startswith(_REASONING_MODEL_PREFIXES):
+        options: dict[str, Any] = {"temperature": temperature}
+        if max_tokens is not None:
+            options["max_tokens"] = max_tokens
+        return options
+    effort = os.getenv("OPENAI_REASONING_EFFORT", "low").strip().lower() or "low"
+    options = {"reasoning_effort": effort}
+    if max_tokens is not None:
+        # Leave headroom for reasoning tokens so short outputs are not cut off.
+        options["max_completion_tokens"] = max_tokens + 1024
+    return options
+
+
 def _openai_client_and_model() -> "tuple[Any, str] | None":
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_key:
@@ -31,8 +57,7 @@ def _openai_client_and_model() -> "tuple[Any, str] | None":
         from openai import OpenAI  # type: ignore[import-not-found]
     except ImportError:
         return None
-    model = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-    return OpenAI(api_key=api_key), model
+    return OpenAI(api_key=api_key), _chat_model()
 
 
 def build_title_generator_from_env() -> "Callable[[str, str], str] | None":
@@ -50,8 +75,7 @@ def build_title_generator_from_env() -> "Callable[[str, str], str] | None":
         user = f"First question:\n{question}\n\nAssistant answer (for context):\n{answer[:600]}"
         response = client.chat.completions.create(
             model=model,
-            temperature=0.3,
-            max_tokens=24,
+            **_completion_options(model, temperature=0.3, max_tokens=24),
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -75,7 +99,7 @@ def build_openai_answer_rewriter_from_env() -> "Callable[..., str] | None":
     except ImportError as exc:
         raise RuntimeError("Install the optional 'llm' dependencies to use OpenAI rewriting.") from exc
 
-    model = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
+    model = _chat_model()
     client = OpenAI(api_key=api_key)
 
     def rewrite(
@@ -110,7 +134,7 @@ def build_openai_answer_rewriter_from_env() -> "Callable[..., str] | None":
 
         response = client.chat.completions.create(
             model=model,
-            temperature=0.2,
+            **_completion_options(model, temperature=0.2),
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
