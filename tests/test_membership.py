@@ -122,6 +122,37 @@ class SubscriberFlowTests(unittest.TestCase):
         challenge = service.subscriber_login_start("subscriber@gsi.org", "subscriber1234")
         self.assertNotIn("demo_code", challenge)
 
+    def test_resend_without_password_step_is_refused(self) -> None:
+        service = _build_service()
+        with self.assertRaises(MembershipError) as ctx:
+            service.subscriber_resend_code("anyone@example.com")
+        self.assertEqual(ctx.exception.status_code, 401)
+        with self.assertRaises(MembershipError):
+            service.subscriber_verify("anyone@example.com", "000000")
+
+    def test_resend_after_password_step_issues_new_code(self) -> None:
+        service = _build_service()
+        service.subscriber_login_start("subscriber@gsi.org", "subscriber1234")
+        challenge = service.subscriber_resend_code("subscriber@gsi.org")
+        result = service.subscriber_verify("subscriber@gsi.org", challenge["demo_code"])
+        self.assertEqual(result["account_type"], "subscriber")
+
+    def test_resend_keeps_wrong_guesses_and_is_capped(self) -> None:
+        service = _build_service()
+        service.subscriber_login_start("subscriber@gsi.org", "subscriber1234")
+        for _ in range(5):
+            with self.assertRaises(MembershipError):
+                service.subscriber_verify("subscriber@gsi.org", "not-it")
+        challenge = service.subscriber_resend_code("subscriber@gsi.org")
+        with self.assertRaises(MembershipError):
+            service.subscriber_verify("subscriber@gsi.org", challenge["demo_code"])
+
+        service.subscriber_login_start("subscriber@gsi.org", "subscriber1234")
+        for _ in range(3):
+            service.subscriber_resend_code("subscriber@gsi.org")
+        with self.assertRaises(MembershipError):
+            service.subscriber_resend_code("subscriber@gsi.org")
+
 
 class SubscribeCheckoutTests(unittest.TestCase):
     def test_subscribe_registers_cognito_user_and_needs_confirm(self) -> None:

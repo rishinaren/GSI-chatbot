@@ -479,6 +479,7 @@ class _PendingCode:
     code: str
     expires_at: float
     attempts: int = 0
+    resends: int = 0
 
 
 class EmailCodeService:
@@ -490,11 +491,13 @@ class EmailCodeService:
         *,
         ttl_seconds: int = 600,
         max_attempts: int = 5,
+        max_resends: int = 3,
         strict_delivery: bool = False,
     ) -> None:
         self._sender = sender
         self._ttl = ttl_seconds
         self._max_attempts = max_attempts
+        self._max_resends = max_resends
         # When strict (i.e. not demo mode), a send failure surfaces as an error so
         # the user isn't silently stranded with no code. In demo mode the code is
         # also returned on-screen, so a failed send is best-effort.
@@ -508,17 +511,37 @@ class EmailCodeService:
         return str(getattr(self._sender, "PROVIDER_NAME", "custom"))
 
     def issue(self, email: str) -> str:
+        key = email.strip().lower()
         code = f"{secrets.randbelow(1_000_000):06d}"
-        self._pending[email.strip().lower()] = _PendingCode(code=code, expires_at=time.time() + self._ttl)
+        self._pending[key] = _PendingCode(code=code, expires_at=time.time() + self._ttl)
         try:
             self._sender.send(email, code)
         except Exception as exc:  # noqa: BLE001 - transport errors are surfaced/logged
             logger.warning("Failed to send login code to %s: %s", email, exc)
             if self._strict:
+                self._pending.pop(key, None)
                 raise MembershipError(
                     "We couldn't send your login code right now. Please try again in a moment.",
                     status_code=502,
                 ) from exc
+        return code
+
+    def resend(self, email: str) -> str:
+        """Send a fresh code, only to someone who already passed the password step.
+
+        Wrong guesses carry over to the new code, and resends are capped, so asking
+        again never buys more guesses.
+        """
+        key = email.strip().lower()
+        pending = self._pending.get(key)
+        expired = pending is not None and time.time() > pending.expires_at
+        if pending is None or expired or pending.resends >= self._max_resends:
+            self._pending.pop(key, None)
+            raise MembershipError("Please sign in again to get a new code.", status_code=401)
+        code = self.issue(email)
+        fresh = self._pending[key]
+        fresh.attempts = pending.attempts
+        fresh.resends = pending.resends + 1
         return code
 
     def verify(self, email: str, code: str) -> bool:
@@ -685,8 +708,7 @@ class MembershipService:
         }
 
     # -- Subscriber path (email 2FA) --------------------------------------
-    def _challenge_response(self, email: str) -> dict[str, Any]:
-        code = self.code_service.issue(email)
+    def _challenge_response(self, email: str, code: str) -> dict[str, Any]:
         response: dict[str, Any] = {
             "challenge": "email_code",
             "email": email.strip().lower(),
@@ -712,11 +734,11 @@ class MembershipService:
     def subscriber_login_start(self, email: str, password: str) -> dict[str, Any]:
         # Validate the password against real Cognito, then require a login code.
         self.subscriber_auth.verify_password(email, password)
-        return self._challenge_response(email)
+        return self._challenge_response(email, self.code_service.issue(email))
 
     def subscriber_resend_code(self, email: str) -> dict[str, Any]:
-        # Re-issue the per-login code (the password was already validated).
-        return self._challenge_response(email)
+        # Only re-issues a code that a password check already started.
+        return self._challenge_response(email, self.code_service.resend(email))
 
     def subscriber_verify(self, email: str, code: str) -> dict[str, Any]:
         if not self.code_service.verify(email, code):
