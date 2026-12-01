@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from standards_rag.answer_prompts import (
+    DEFAULT_ANSWER_LEVEL,
     build_rewriter_system_prompt,
     build_title_system_prompt,
     is_comparison_question,
@@ -22,6 +23,32 @@ def openai_rewriter_enabled() -> bool:
     return False
 
 
+DEFAULT_CHAT_MODEL = "gpt-6-luna"
+
+# Reasoning-model families reject a custom ``temperature`` and ``max_tokens``; they take
+# ``max_completion_tokens`` (which also covers hidden reasoning) and ``reasoning_effort``.
+_REASONING_MODEL_PREFIXES = ("gpt-5", "gpt-6", "o1", "o3", "o4")
+
+
+def _chat_model() -> str:
+    return os.getenv("OPENAI_CHAT_MODEL", DEFAULT_CHAT_MODEL).strip() or DEFAULT_CHAT_MODEL
+
+
+def _completion_options(model: str, *, temperature: float, max_tokens: int | None = None) -> dict[str, Any]:
+    """Sampling options that the given model accepts."""
+    if not model.lower().startswith(_REASONING_MODEL_PREFIXES):
+        options: dict[str, Any] = {"temperature": temperature}
+        if max_tokens is not None:
+            options["max_tokens"] = max_tokens
+        return options
+    effort = os.getenv("OPENAI_REASONING_EFFORT", "low").strip().lower() or "low"
+    options = {"reasoning_effort": effort}
+    if max_tokens is not None:
+        # Leave headroom for reasoning tokens so short outputs are not cut off.
+        options["max_completion_tokens"] = max_tokens + 1024
+    return options
+
+
 def _openai_client_and_model() -> "tuple[Any, str] | None":
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_key:
@@ -30,8 +57,7 @@ def _openai_client_and_model() -> "tuple[Any, str] | None":
         from openai import OpenAI  # type: ignore[import-not-found]
     except ImportError:
         return None
-    model = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
-    return OpenAI(api_key=api_key), model
+    return OpenAI(api_key=api_key), _chat_model()
 
 
 def build_title_generator_from_env() -> "Callable[[str, str], str] | None":
@@ -49,8 +75,7 @@ def build_title_generator_from_env() -> "Callable[[str, str], str] | None":
         user = f"First question:\n{question}\n\nAssistant answer (for context):\n{answer[:600]}"
         response = client.chat.completions.create(
             model=model,
-            temperature=0.3,
-            max_tokens=24,
+            **_completion_options(model, temperature=0.3, max_tokens=24),
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -61,7 +86,7 @@ def build_title_generator_from_env() -> "Callable[[str, str], str] | None":
     return generate_title
 
 
-def build_openai_answer_rewriter_from_env() -> Callable[[str, str, list[Citation]], str] | None:
+def build_openai_answer_rewriter_from_env() -> "Callable[..., str] | None":
     if not openai_rewriter_enabled():
         return None
 
@@ -74,10 +99,18 @@ def build_openai_answer_rewriter_from_env() -> Callable[[str, str, list[Citation
     except ImportError as exc:
         raise RuntimeError("Install the optional 'llm' dependencies to use OpenAI rewriting.") from exc
 
-    model = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini").strip()
+    model = _chat_model()
     client = OpenAI(api_key=api_key)
 
-    def rewrite(draft_answer: str, question: str, citations: list[Citation]) -> str:
+    def rewrite(
+        draft_answer: str,
+        question: str,
+        citations: list[Citation],
+        *,
+        attachments: list[str] | None = None,
+        level: str = DEFAULT_ANSWER_LEVEL,
+        rephrase: bool = False,
+    ) -> str:
         citation_lines = []
         for index, citation in enumerate(citations, start=1):
             cite_dict = citation.to_dict()
@@ -85,6 +118,12 @@ def build_openai_answer_rewriter_from_env() -> Callable[[str, str, list[Citation
 
         system = build_rewriter_system_prompt(
             include_comparison_schema=is_comparison_question(question),
+            attachment_names=attachments,
+            include_design_guidance=any(
+                citation.source_kind == "design_guidance" for citation in citations
+            ),
+            level=level,
+            rephrase=rephrase,
         )
 
         user = (
@@ -95,7 +134,7 @@ def build_openai_answer_rewriter_from_env() -> Callable[[str, str, list[Citation
 
         response = client.chat.completions.create(
             model=model,
-            temperature=0.2,
+            **_completion_options(model, temperature=0.2),
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},

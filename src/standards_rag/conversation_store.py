@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from standards_rag.answer_prompts import DEFAULT_ANSWER_LEVEL
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
@@ -21,6 +23,14 @@ class StoredMessage:
     text: str
     citations: list[dict[str, Any]] = field(default_factory=list)
     created_at: str = field(default_factory=_utc_now_iso)
+    # File names only, for questions that carried an attachment. The document text
+    # is never stored - this exists so a reopened chat still shows what was asked
+    # about, not so the file can be read again.
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    # Assistant answers only: the reader level ``text`` is written for, and every
+    # level it has been written at, so switching back is instant and costs nothing.
+    level: str | None = None
+    versions: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -32,7 +42,17 @@ class StoredMessage:
             text=str(data["text"]),
             citations=list(data.get("citations", [])),
             created_at=str(data.get("created_at") or _utc_now_iso()),
+            attachments=list(data.get("attachments", [])),
+            level=data.get("level"),
+            versions={str(k): str(v) for k, v in (data.get("versions") or {}).items()},
         )
+
+    def switch_level(self, level: str, text: str, *, default_level: str) -> None:
+        """Show ``text`` as the ``level`` version, keeping the one it replaces."""
+        self.versions.setdefault(self.level or default_level, self.text)
+        self.versions[level] = text
+        self.text = text
+        self.level = level
 
 
 @dataclass
@@ -82,10 +102,15 @@ class ConversationRecord:
 # single DynamoDB table (PK user_id, SK conversation_id) we store each project
 # as an item whose sort key is prefixed so it can be told apart from chats.
 PROJECT_SORT_KEY_PREFIX = "PROJECT#"
+PREFERENCES_SORT_KEY = "PROFILE#PREFERENCES"
 
 
 def _is_project_key(conversation_id: str) -> bool:
     return conversation_id.startswith(PROJECT_SORT_KEY_PREFIX)
+
+
+def _is_non_conversation_key(conversation_id: str) -> bool:
+    return _is_project_key(conversation_id) or conversation_id == PREFERENCES_SORT_KEY
 
 
 @dataclass
@@ -128,6 +153,52 @@ class ProjectRecord:
         )
 
 
+@dataclass
+class UserPreferences:
+    user_id: str
+    focus: str
+    # How much an answer explains: beginner, intermediate or advanced.
+    level: str = DEFAULT_ANSWER_LEVEL
+    created_at: str = field(default_factory=_utc_now_iso)
+    updated_at: str = field(default_factory=_utc_now_iso)
+
+    def to_public_dict(self) -> dict[str, object]:
+        return {
+            "focus": self.focus,
+            "level": self.level,
+            "onboarding_complete": True,
+            "updated_at": self.updated_at,
+        }
+
+    def to_item(self) -> dict[str, object]:
+        return {
+            "user_id": self.user_id,
+            "conversation_id": PREFERENCES_SORT_KEY,
+            "record_type": "preferences",
+            "focus": self.focus,
+            "level": self.level,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_item(cls, data: dict[str, Any]) -> "UserPreferences":
+        return cls(
+            user_id=str(data["user_id"]),
+            focus=str(data.get("focus") or "testing"),
+            level=str(data.get("level") or DEFAULT_ANSWER_LEVEL),
+            created_at=str(data.get("created_at") or _utc_now_iso()),
+            updated_at=str(data.get("updated_at") or _utc_now_iso()),
+        )
+
+    def update(self, *, focus: str | None, level: str | None) -> None:
+        if focus:
+            self.focus = focus
+        if level:
+            self.level = level
+        self.updated_at = _utc_now_iso()
+
+
 class ConversationStore(ABC):
     @abstractmethod
     def list_conversations(self, user_id: str, *, limit: int = 50) -> list[ConversationRecord]:
@@ -159,7 +230,16 @@ class ConversationStore(ABC):
         citations: list[dict[str, Any]],
         unit_preference: str | None = None,
         title_generator: Callable[[str, str], str] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        level: str | None = None,
     ) -> ConversationRecord:
+        raise NotImplementedError
+
+    @abstractmethod
+    def set_answer_level(
+        self, user_id: str, conversation_id: str, index: int, *, level: str, text: str
+    ) -> ConversationRecord | None:
+        """Make ``text`` the shown version of the answer at ``index``."""
         raise NotImplementedError
 
     @abstractmethod
@@ -194,11 +274,22 @@ class ConversationStore(ABC):
     def delete_project(self, user_id: str, project_id: str) -> bool:
         raise NotImplementedError
 
+    @abstractmethod
+    def get_user_preferences(self, user_id: str) -> UserPreferences | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def set_user_preferences(
+        self, user_id: str, focus: str | None = None, *, level: str | None = None
+    ) -> UserPreferences:
+        raise NotImplementedError
+
 
 class InMemoryConversationStore(ConversationStore):
     def __init__(self) -> None:
         self._records: dict[tuple[str, str], ConversationRecord] = {}
         self._projects: dict[tuple[str, str], ProjectRecord] = {}
+        self._preferences: dict[str, UserPreferences] = {}
 
     def list_conversations(self, user_id: str, *, limit: int = 50) -> list[ConversationRecord]:
         rows = [record for (uid, _), record in self._records.items() if uid == user_id]
@@ -236,6 +327,8 @@ class InMemoryConversationStore(ConversationStore):
         citations: list[dict[str, Any]],
         unit_preference: str | None = None,
         title_generator: Callable[[str, str], str] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        level: str | None = None,
     ) -> ConversationRecord:
         record = self.get_conversation(user_id, conversation_id)
         if record is None:
@@ -247,13 +340,29 @@ class InMemoryConversationStore(ConversationStore):
             self._records[(user_id, conversation_id)] = record
 
         is_first_turn = not record.messages
-        record.messages.append(StoredMessage(role="user", text=question))
-        record.messages.append(StoredMessage(role="assistant", text=answer, citations=citations))
+        record.messages.append(
+            StoredMessage(role="user", text=question, attachments=list(attachments or []))
+        )
+        record.messages.append(
+            StoredMessage(role="assistant", text=answer, citations=citations, level=level)
+        )
         record.updated_at = _utc_now_iso()
         if unit_preference:
             record.unit_preference = unit_preference
         if record.title == "New chat" and is_first_turn:
             record.title = _resolve_title(question, answer, title_generator)
+        return record
+
+    def set_answer_level(
+        self, user_id: str, conversation_id: str, index: int, *, level: str, text: str
+    ) -> ConversationRecord | None:
+        record = self.get_conversation(user_id, conversation_id)
+        if record is None or not 0 <= index < len(record.messages):
+            return None
+        message = record.messages[index]
+        if message.role != "assistant":
+            return None
+        message.switch_level(level, text, default_level=DEFAULT_ANSWER_LEVEL)
         return record
 
     def set_pinned(
@@ -310,6 +419,22 @@ class InMemoryConversationStore(ConversationStore):
                     record.project_id = None
         return removed
 
+    def get_user_preferences(self, user_id: str) -> UserPreferences | None:
+        return self._preferences.get(user_id)
+
+    def set_user_preferences(
+        self, user_id: str, focus: str | None = None, *, level: str | None = None
+    ) -> UserPreferences:
+        current = self._preferences.get(user_id)
+        if current is None:
+            current = UserPreferences(
+                user_id=user_id, focus=focus or "both", level=level or DEFAULT_ANSWER_LEVEL
+            )
+            self._preferences[user_id] = current
+        else:
+            current.update(focus=focus, level=level)
+        return current
+
 
 class DynamoDBConversationStore(ConversationStore):
     def __init__(self, *, table_name: str, region: str | None = None, ttl_days: int = 90) -> None:
@@ -334,12 +459,14 @@ class DynamoDBConversationStore(ConversationStore):
         records = [
             ConversationRecord.from_dict(item)
             for item in response.get("Items", [])
-            if not _is_project_key(str(item.get("conversation_id", "")))
+            if not _is_non_conversation_key(str(item.get("conversation_id", "")))
         ]
         records.sort(key=lambda item: (item.pinned, item.updated_at), reverse=True)
         return records[:limit]
 
     def get_conversation(self, user_id: str, conversation_id: str) -> ConversationRecord | None:
+        if _is_non_conversation_key(conversation_id):
+            return None
         response = self._table.get_item(Key={"user_id": user_id, "conversation_id": conversation_id})
         item = response.get("Item")
         return ConversationRecord.from_dict(item) if item else None
@@ -372,6 +499,8 @@ class DynamoDBConversationStore(ConversationStore):
         citations: list[dict[str, Any]],
         unit_preference: str | None = None,
         title_generator: Callable[[str, str], str] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        level: str | None = None,
     ) -> ConversationRecord:
         record = self.get_conversation(user_id, conversation_id)
         if record is None:
@@ -381,8 +510,12 @@ class DynamoDBConversationStore(ConversationStore):
                 title="New chat",
             )
         is_first_turn = not record.messages
-        record.messages.append(StoredMessage(role="user", text=question))
-        record.messages.append(StoredMessage(role="assistant", text=answer, citations=citations))
+        record.messages.append(
+            StoredMessage(role="user", text=question, attachments=list(attachments or []))
+        )
+        record.messages.append(
+            StoredMessage(role="assistant", text=answer, citations=citations, level=level)
+        )
         record.updated_at = _utc_now_iso()
         if unit_preference:
             record.unit_preference = unit_preference
@@ -398,6 +531,19 @@ class DynamoDBConversationStore(ConversationStore):
         if record is None:
             return None
         record.pinned = pinned
+        self._table.put_item(Item=record.to_dict())
+        return record
+
+    def set_answer_level(
+        self, user_id: str, conversation_id: str, index: int, *, level: str, text: str
+    ) -> ConversationRecord | None:
+        record = self.get_conversation(user_id, conversation_id)
+        if record is None or not 0 <= index < len(record.messages):
+            return None
+        message = record.messages[index]
+        if message.role != "assistant":
+            return None
+        message.switch_level(level, text, default_level=DEFAULT_ANSWER_LEVEL)
         self._table.put_item(Item=record.to_dict())
         return record
 
@@ -473,6 +619,26 @@ class DynamoDBConversationStore(ConversationStore):
             Key={"user_id": user_id, "conversation_id": self._project_sort_key(project_id)}
         )
         return True
+
+    def get_user_preferences(self, user_id: str) -> UserPreferences | None:
+        response = self._table.get_item(
+            Key={"user_id": user_id, "conversation_id": PREFERENCES_SORT_KEY}
+        )
+        item = response.get("Item")
+        return UserPreferences.from_item(item) if item else None
+
+    def set_user_preferences(
+        self, user_id: str, focus: str | None = None, *, level: str | None = None
+    ) -> UserPreferences:
+        current = self.get_user_preferences(user_id)
+        if current is None:
+            current = UserPreferences(
+                user_id=user_id, focus=focus or "both", level=level or DEFAULT_ANSWER_LEVEL
+            )
+        else:
+            current.update(focus=focus, level=level)
+        self._table.put_item(Item=current.to_item())
+        return current
 
 
 def _title_from_question(question: str) -> str:

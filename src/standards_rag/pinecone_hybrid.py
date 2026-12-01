@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Iterable
 
+from standards_rag.design_guidance import DESIGN_GUIDANCE_NAMESPACE
 from standards_rag.models import SourceChunk, StandardDocument
 from standards_rag.retrieval import (
     InMemoryStandardsStore,
     SearchResult,
+    _chunk_index_text,
     rerank_results_for_citation,
-    section_intent_boost,
     _tokens,
 )
 
 _DEFAULT_EMBED_MODEL = "llama-text-embed-v2"
 # Max inputs per inference.embed() request for llama-text-embed-v2.
 _EMBED_INPUT_LIMIT = 96
+_EMBED_TOKEN_BUDGET_PER_MINUTE = 180_000
 # Isolated namespace for video-transcript vectors so they never pollute standards
 # chunk retrieval (which uses the default namespace).
 VIDEO_NAMESPACE = "videos"
@@ -71,10 +74,16 @@ def pinecone_enabled_from_env() -> bool:
     return bool(config.api_key and config.index_name)
 
 
-def attach_pinecone_index(store: InMemoryStandardsStore) -> PineconeHybridStore:
+def attach_pinecone_index(
+    store: InMemoryStandardsStore,
+    *,
+    namespace_override: str | None = None,
+) -> PineconeHybridStore:
     """Wrap an existing in-memory store with Pinecone upsert/query behavior."""
 
     config = load_pinecone_config_from_env()
+    if namespace_override is not None:
+        config = replace(config, namespace=namespace_override)
     if not config.api_key or not config.index_name:
         raise RuntimeError("Set PINECONE_API_KEY and PINECONE_INDEX to use Pinecone retrieval.")
 
@@ -85,6 +94,8 @@ def attach_pinecone_index(store: InMemoryStandardsStore) -> PineconeHybridStore:
     hybrid._pc = _require_pinecone()
     hybrid._client = hybrid._pc(api_key=config.api_key)
     hybrid._index = hybrid._connect_index(hybrid._client, config.index_name)
+    hybrid._embed_window_started = time.monotonic()
+    hybrid._estimated_embed_tokens = 0
 
     hybrid.documents = store.documents
     hybrid.chunks = store.chunks
@@ -102,6 +113,8 @@ class PineconeHybridStore(InMemoryStandardsStore):
         self._pc = _require_pinecone()
         self._client = self._pc(api_key=config.api_key)
         self._index = self._connect_index(self._client, config.index_name)
+        self._embed_window_started = time.monotonic()
+        self._estimated_embed_tokens = 0
 
     def upsert_embeddings(self, chunks: Iterable[SourceChunk]) -> None:
         chunk_list = list(chunks)
@@ -123,6 +136,13 @@ class PineconeHybridStore(InMemoryStandardsStore):
                 "heading": (chunk.heading or "")[:120],
                 "section_type": str(chunk.metadata.get("section_type", "other")),
                 "document_type": document.document_type.value,
+                "corpus_kind": document.metadata.get("corpus_kind", "standards"),
+                "authority": document.metadata.get("authority", "normative_or_published"),
+                "publication_year": document.year,
+                "edition": document.metadata.get("edition"),
+                "volume": document.metadata.get("volume"),
+                "chapter": chunk.metadata.get("chapter"),
+                "printed_page": chunk.metadata.get("printed_page_label"),
             }
             metadata = {key: value for key, value in metadata.items() if value is not None}
             vectors.append({"id": chunk.chunk_id, "values": values, "metadata": metadata})
@@ -147,6 +167,35 @@ class PineconeHybridStore(InMemoryStandardsStore):
 
         for _, chunk_list in flattened:
             self.upsert_embeddings(chunk_list)
+
+    def index_stats(self) -> dict[str, int]:
+        """Live vector counts, for the admin status panel. Raises if unreachable."""
+        raw = self._index.describe_index_stats()
+        data = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
+        namespaces = data.get("namespaces") or {}
+
+        def count(*names: str) -> int:
+            for name in names:
+                entry = namespaces.get(name)
+                if entry:
+                    return int(entry.get("vector_count") or 0)
+            return 0
+
+        # An unnamed namespace is reported as "__default__" by current clients
+        # and as "" by older ones, so accept either.
+        default_keys = ("__default__", "") if self.config.namespace is None else (self.config.namespace,)
+        return {
+            "total": int(data.get("total_vector_count") or 0),
+            "standards": count(*default_keys),
+            "design_guidance": count(DESIGN_GUIDANCE_NAMESPACE),
+            "videos": count(VIDEO_NAMESPACE),
+        }
+
+    def delete_chunks(self, chunk_ids: Iterable[str]) -> None:
+        """Delete chunk vectors from the standards namespace (Pinecone caps ids at 1000)."""
+        ids = [str(chunk_id) for chunk_id in chunk_ids]
+        for start in range(0, len(ids), 1000):
+            self._index.delete(ids=ids[start : start + 1000], namespace=self.config.namespace)
 
     def upsert_video_chunks(self, vectors: list[dict[str, object]]) -> None:
         """Upsert pre-built video-transcript vectors into the isolated video namespace."""
@@ -207,27 +256,49 @@ class PineconeHybridStore(InMemoryStandardsStore):
         )
 
         matches = getattr(query_response, "matches", None) or []
-        fused_scores: list[tuple[float, str]] = []
-        for match in matches:
+        semantic_rank: dict[str, int] = {}
+        for rank, match in enumerate(matches, start=1):
             chunk_id = str(match.id)
             pinecone_score = float(match.score or 0.0)
-            chunk = self.chunks.get(chunk_id)
-            if not chunk:
+            if chunk_id not in self.chunks or pinecone_score < min_score:
                 continue
-            document = self.documents[chunk.document_id]
-            lexical_score = _lexical_overlap_score(query_terms, chunk, document)
-            intent_boost = section_intent_boost(query, chunk)
-            fused = 0.65 * pinecone_score + 0.35 * lexical_score + intent_boost
-            if fused >= min_score:
-                fused_scores.append((fused, chunk_id))
+            semantic_rank.setdefault(chunk_id, rank)
 
-        fused_scores.sort(key=lambda item: item[0], reverse=True)
+        # Dense-only candidate generation misses exact titles and designations surprisingly
+        # often. Run the local lexical index as a second retriever and fuse the two ranked
+        # lists. Reciprocal-rank fusion is intentionally scale-independent: Pinecone cosine
+        # scores and the local TF-IDF-like scores are not directly comparable.
+        lexical = super().search(
+            query,
+            top_k=max(top_k * 8, 32),
+            document_ids=document_ids,
+            min_score=max(min_score * 0.5, 0.003),
+        )
+        lexical_rank = {
+            result.chunk.chunk_id: rank for rank, result in enumerate(lexical, start=1)
+        }
+
+        candidate_ids = set(semantic_rank) | set(lexical_rank)
+        fused_scores: list[tuple[float, str]] = []
+        rrf_k = 60
+        for chunk_id in candidate_ids:
+            score = 0.0
+            if chunk_id in semantic_rank:
+                score += 0.50 / (rrf_k + semantic_rank[chunk_id])
+            if chunk_id in lexical_rank:
+                score += 0.50 / (rrf_k + lexical_rank[chunk_id])
+            # Scale into the historical score range used by downstream confidence gates.
+            fused_scores.append((score * 30.0, chunk_id))
+
+        fused_scores.sort(key=lambda item: (-item[0], item[1]))
         if fused_scores:
             candidates: list[SearchResult] = []
             for score, chunk_id in fused_scores[: max(top_k * 4, 16)]:
                 chunk = self.chunks[chunk_id]
                 document = self.documents[chunk.document_id]
-                matched_terms = tuple(sorted(set(query_terms) & set(_tokens(chunk.text))))
+                matched_terms = tuple(
+                    sorted(set(query_terms) & set(_tokens(_chunk_index_text(chunk, document))))
+                )
                 candidates.append(
                     SearchResult(
                         chunk=chunk,
@@ -249,12 +320,39 @@ class PineconeHybridStore(InMemoryStandardsStore):
         # llama-text-embed-v2 caps inputs at 96 per request, so embed in batches.
         vectors: list[list[float]] = []
         for start in range(0, len(texts), _EMBED_INPUT_LIMIT):
-            response = self._client.inference.embed(
-                model=self.config.embed_model,
-                inputs=texts[start : start + _EMBED_INPUT_LIMIT],
-                parameters=_embed_parameters("passage"),
-            )
+            batch = texts[start : start + _EMBED_INPUT_LIMIT]
+            estimated_batch_tokens = max(sum(len(text) for text in batch) // 4, 1)
+            elapsed = time.monotonic() - self._embed_window_started
+            if elapsed >= 60:
+                self._embed_window_started = time.monotonic()
+                self._estimated_embed_tokens = 0
+                elapsed = 0
+            if (
+                self._estimated_embed_tokens
+                and self._estimated_embed_tokens + estimated_batch_tokens
+                > _EMBED_TOKEN_BUDGET_PER_MINUTE
+            ):
+                _sleep_in_short_intervals(max(61 - elapsed, 0))
+                self._embed_window_started = time.monotonic()
+                self._estimated_embed_tokens = 0
+
+            response = None
+            for attempt in range(4):
+                try:
+                    response = self._client.inference.embed(
+                        model=self.config.embed_model,
+                        inputs=batch,
+                        parameters=_embed_parameters("passage"),
+                    )
+                    break
+                except Exception as exc:
+                    if not _is_rate_limit_error(exc) or attempt == 3:
+                        raise
+                    _sleep_in_short_intervals(30)
+            if response is None:  # pragma: no cover - loop either succeeds or raises
+                raise RuntimeError("Pinecone embedding returned no response.")
             vectors.extend(_extract_embedding_vectors(response))
+            self._estimated_embed_tokens += estimated_batch_tokens
         return vectors
 
     def _embed_query(self, text: str) -> list[float]:
@@ -320,6 +418,18 @@ def _extract_embedding_vectors(response: object) -> list[list[float]]:
 def _embed_parameters(input_type: str) -> dict[str, str]:
     truncate = os.getenv("PINECONE_EMBED_TRUNCATE", "END").strip() or "END"
     return {"input_type": input_type, "truncate": truncate}
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    return getattr(exc, "status", None) == 429 or "RESOURCE_EXHAUSTED" in str(exc)
+
+
+def _sleep_in_short_intervals(seconds: float) -> None:
+    remaining = max(seconds, 0)
+    while remaining > 0:
+        interval = min(remaining, 30)
+        time.sleep(interval)
+        remaining -= interval
 
 
 def _lexical_overlap_score(

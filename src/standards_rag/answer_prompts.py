@@ -26,16 +26,30 @@ When citing with [n]:
 """
 
 REWRITER_GROUNDING = """
-You are turning retrieved standard excerpts into a clear, explanatory answer for an engineer.
+You are turning retrieved source excerpts into a clear, explanatory answer for an engineer.
 - Explain what the cited evidence means in plain, well-structured prose. Paraphrase and synthesize;
   do NOT copy the excerpt sentences verbatim and do NOT just list raw quotes.
 - Lead with a direct, helpful answer to the question, then expand with the supporting detail.
 - Every factual claim must stay grounded in the retrieved excerpts. Do not add facts, numbers,
   standards, or applicability statements that are not supported by the cited evidence.
+- Never infer that a standard omits, forbids, or does not require something merely because the
+  retrieved excerpts do not mention it. Say that the excerpts do not establish the point.
 - Attach the inline [n] marker(s) to the claim each excerpt supports, using the same numbering as the
   draft. Keep a marker on every sentence that states a sourced fact so citations stay traceable.
 - Prefer short paragraphs or tight bullet points over a wall of text.
 - If the evidence only partially answers the question, say plainly what the excerpts do and do not establish.
+"""
+
+DESIGN_GUIDANCE_RULES = """
+Some citations have `source_kind: design_guidance`. They come from Robert M. Koerner's
+Designing with Geosynthetics, 6th Edition (2012), not from a current standard.
+- Call this material "design guidance" or name the book. Never call it a requirement,
+  standard, code, or current specification.
+- Do not use "shall", "must", or "required" for a claim supported only by design guidance.
+- When both source kinds are present, distinguish current standards evidence from design
+  guidance. A standard controls if the sources differ.
+- Preserve worked equations, factors of safety, assumptions, and application limits only
+  when the cited excerpt supports them.
 """
 
 COMPARISON_ANSWER_SCHEMA = """
@@ -51,6 +65,16 @@ CITATION_AUDIT = """
 Quick check before you finish:
 - Each [n] should still attach to the same claim as in the draft.
 - Adjust wording only if the cited draft meaning stays the same.
+- Put each [n] right after the sentence it supports, not at the end of the paragraph.
+  Begin every paragraph and every bullet with a sourced sentence that carries its marker,
+  including the opening answer sentence. Any sentence that names a standard needs a marker.
+- Plain-language explanation may follow a sourced sentence in the same paragraph without a
+  marker, as long as it adds no new facts, numbers, requirements, uses or standard names.
+- Do not add a closing summary paragraph ("In summary", "Overall"); end on the last
+  sourced point.
+- Do not add sentences about how important, crucial or essential something is, about
+  typical applications, about results being "accurate and reliable", or about how a
+  standard is developed or reviewed, unless an excerpt says so.
 """
 
 MATH_AND_FORMAT_RULES = """
@@ -95,12 +119,20 @@ def sanitize_math_markdown(text: str) -> str:
     text = re.sub(r"\\\[(.+?)\\\]", lambda m: f"$$ {m.group(1).strip()} $$", text, flags=re.S)
     fixed: list[str] = []
     in_code = False
+    in_display = False
     for line in text.split("\n"):
         stripped = line.strip()
         if stripped.startswith("```"):
             in_code = not in_code
             fixed.append(line)
-        elif in_code or not stripped or stripped.startswith("$$"):
+        elif not in_code and stripped == "$$":
+            # A bare "$$" opens or closes a display block; the lines between are
+            # already math and must not be wrapped again ("$$\n$$ x $$\n$$").
+            in_display = not in_display
+            fixed.append(line)
+        elif in_display and stripped.startswith("$$") and stripped.endswith("$$"):
+            fixed.append(stripped.strip("$").strip())
+        elif in_code or in_display or not stripped or stripped.startswith("$$"):
             fixed.append(line)
         elif _is_bare_equation_line(stripped):
             body = re.sub(r"\s+", " ", stripped.replace("$", " ")).strip()
@@ -123,12 +155,132 @@ def is_comparison_question(question: str) -> bool:
     return False
 
 
-def build_rewriter_system_prompt(*, include_comparison_schema: bool) -> str:
+ATTACHED_DOCUMENT_RULES = """
+The user attached their own document to this question ({names}). Evidence whose citation
+metadata says `'source_kind': 'attachment'` comes from that upload; other evidence is a
+published standard or clearly labeled design guidance from the library.
+- Keep the two apart in every sentence. Say "your document" (or its file name) for the
+  upload and name the standard for library evidence. Never present the upload as though it
+  were published literature, and never let it stand in for what a standard requires.
+- When the question compares the two, answer in that shape: what the attached document
+  says, what the standards require, and where they agree, differ, or go unaddressed.
+- The upload is not authoritative. If it conflicts with a cited standard, say so and let
+  the standard carry the requirement.
+- If the retrieved standards do not cover something the attached document raises, say the
+  library does not establish it rather than filling the gap from general knowledge.
+"""
+
+
+ANSWER_LEVELS = ("beginner", "intermediate", "advanced")
+DEFAULT_ANSWER_LEVEL = "intermediate"
+
+
+def normalize_answer_level(value: object) -> str | None:
+    """The level name if ``value`` is one, else None."""
+    level = str(value or "").strip().lower()
+    return level if level in ANSWER_LEVELS else None
+
+
+# How much to say. Every level gets the same facts and the same citations; what changes
+# is how much of them the answer carries. The UI calls the levels Succinct, Balanced and
+# Detailed; the stored names predate those labels. Succinct is shorter, not simpler: any
+# reader can pick it, so it keeps the standard's own terms and drops all but the key
+# points. Advanced is deliberately "more depth, not harder words" - a specialist wants
+# the conditions and limits spelled out, not the prose made denser.
+ANSWER_LEVEL_RULES = {
+    "beginner": """
+Reader level: SUCCINCT - any reader, from a newcomer to a specialist, who wants only the
+key points.
+- Open with one or two sentences that answer the question directly, keeping the key words
+  of the excerpt (the property, the material, the test) so the source stays traceable.
+- Then add only the one to three points that matter most for this question, such as what
+  is measured or required and the main condition or limit the excerpts state. Leave out
+  background, procedure steps and anything the question did not ask about.
+- Use the standard's own terms as they are. Do not stop to define or explain them, and do
+  not swap them for everyday words.
+- Write no equation, formula or math symbol, even when the excerpts give one: no $ or $$
+  math at all. Say in words what is calculated instead. Leave out specimen dimensions,
+  rates, pressures, unit conversions and clause-level detail. Give a number only when it
+  is the answer or central to it, with its unit.
+- When comparing standards, give each one a sentence, then one sentence on the key
+  difference.
+- Every sentence must state a fact from the excerpts and end with its marker. Stop when
+  the key points are made; do not close with a sentence on why the result matters or
+  where it is used.
+- About 50 to 100 words, in one or two short paragraphs. No tables, no headings, no
+  bullet lists.
+""",
+    "intermediate": """
+Reader level: INTERMEDIATE - a practicing engineer or technician who knows the basics of
+geosynthetics. Use standard terminology and briefly explain less common terms. Give the key
+detail that answers the question (what is measured, how, and the main conditions or limits
+the evidence states) without walking through every clause.
+""",
+    "advanced": """
+Reader level: ADVANCED - a specialist such as a design engineer, lab manager or
+specification writer. Advanced means more depth and precision, not harder words: write
+plain, direct sentences with no buzzwords, filler or textbook background.
+- Lead with a one- or two-sentence precise answer.
+- Then give the specifics the excerpts support, one fact per bullet with a short bold label,
+  each bullet ending with its marker. Look for test conditions, specimen size and
+  conditioning, rates, equations (with each variable defined), values and tolerances,
+  units, what must be reported, precision and bias, and stated limitations or exclusions.
+- Include only the items the excerpts actually give and skip the rest without comment.
+  Never say a detail is "implied", and do not infer what a standard omits.
+- Do not define basic terms. Use a short table only to compare values across standards.
+- About 200 to 400 words, depending on how much the excerpts support.
+""",
+}
+
+# Last in the prompt, where a small model weighs it most. These phrases add no facts
+# and were the bulk of what made answers read as padded.
+PLAIN_WORDS_RULE = """
+Never use the words "crucial", "essential", "comprehensive" or "robust", and never say a
+method "ensures accurate and reliable results". State the fact and stop.
+"""
+
+REPHRASE_RULES = """
+This answer was already given to the user at another reader level. The draft holds that
+answer followed by the full text of the excerpts it cites. Write a new answer to the same
+question for the reader level below. Do not contradict the answer already given, but do not
+copy its structure either: restructure freely. A succinct version should be shorter and
+keep only the key points; an advanced version should add specifics from the excerpt text,
+each attached to the matching [n] marker. Copy any equation exactly as it appears in the
+answer already given; never rearrange or re-derive one. Do not mention that this is a
+rewrite or name the reader level.
+"""
+
+
+def build_rewriter_system_prompt(
+    *,
+    include_comparison_schema: bool,
+    attachment_names: list[str] | None = None,
+    include_design_guidance: bool = False,
+    level: str = DEFAULT_ANSWER_LEVEL,
+    rephrase: bool = False,
+) -> str:
+    source_description = (
+        "standards and non-normative engineering design guidance"
+        if include_design_guidance
+        else "standards documents"
+    )
+    level = normalize_answer_level(level) or DEFAULT_ANSWER_LEVEL
+    # Succinct summarizes for any reader; the other two levels explain.
+    if level == "beginner":
+        task = (
+            "Rewrite it into a short, clear summary of the key points that any reader can "
+            "take in quickly."
+        )
+    else:
+        reader = {"intermediate": "an engineer", "advanced": "a specialist"}[level]
+        task = (
+            f"Rewrite it into a clear, conversational explanation that {reader} can read and "
+            "understand, as if you are teaching the concept."
+        )
     parts = [
-        "You are a knowledgeable technical assistant for geosynthetics standards.\n",
-        "The draft below is a list of raw excerpts retrieved from standards documents. "
-        "Rewrite it into a clear, conversational explanation that an engineer can read and "
-        "understand, as if you are teaching the concept.\n",
+        "You are a knowledgeable technical assistant for geosynthetics.\n",
+        f"The draft below is a list of raw excerpts retrieved from {source_description}. "
+        f"{task} Write for the reader level given at the end of these instructions.\n",
         "Explain what the retrieved evidence means in your own words; do NOT just repeat the "
         "excerpts verbatim. Synthesize the points into coherent prose and short paragraphs.\n",
         "Stay strictly grounded: only state facts, numbers, and conclusions that the retrieved "
@@ -137,8 +289,16 @@ def build_rewriter_system_prompt(*, include_comparison_schema: bool) -> str:
         REWRITER_GROUNDING.strip(),
         "\n\n",
     ]
-    if include_comparison_schema:
+    # The five-part comparison layout is too long for a succinct answer; its rules
+    # carry their own short way to compare.
+    if include_comparison_schema and level != "beginner":
         parts.append(COMPARISON_ANSWER_SCHEMA.strip())
+        parts.append("\n\n")
+    if include_design_guidance:
+        parts.append(DESIGN_GUIDANCE_RULES.strip())
+        parts.append("\n\n")
+    if attachment_names:
+        parts.append(ATTACHED_DOCUMENT_RULES.format(names=", ".join(attachment_names)).strip())
         parts.append("\n\n")
     parts.append(CITATION_AUDIT.strip())
     parts.append("\n\n")
@@ -154,11 +314,15 @@ def build_rewriter_system_prompt(*, include_comparison_schema: bool) -> str:
         "- If the draft says meanings/usages are context-dependent, keep that framing.\n"
         "- Keep per-context bullet points when they are present in the draft.\n"
         "- Name the issuing body of each standard you cite (for example 'ASTM D4595', "
-        "'GRI GM13', 'ISO 10319'). When the question targets a specific body or compares "
-        "bodies, make clear which body's standards each part of the answer draws on.\n"
+        "'GRI GM13', 'ISO 10319'). Label book evidence as design guidance instead. When "
+        "the question compares sources, make clear which source each part draws on.\n"
         "- Never mention the rewrite process (for example, do not say 'Here is a clearer version "
         "of your draft').\n"
     )
+    if rephrase:
+        parts.append("\n" + REPHRASE_RULES.strip() + "\n")
+    parts.append("\n" + ANSWER_LEVEL_RULES[level].strip())
+    parts.append("\n\n" + PLAIN_WORDS_RULE.strip())
     return "".join(parts)
 
 

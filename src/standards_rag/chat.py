@@ -6,29 +6,61 @@ import os
 import re
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
-from standards_rag.citation_validation import validate_answer_citations
+from standards_rag.answer_prompts import DEFAULT_ANSWER_LEVEL, normalize_answer_level
+from standards_rag.attachments import (
+    Attachment,
+    attachment_citations,
+    passage_text,
+    retrieval_hint,
+    select_passages,
+)
+from standards_rag.citation_validation import (
+    CITE_MARKER,
+    attach_missing_markers,
+    drop_unsupported_sentences,
+    uncited_standard_claims,
+    unsupported_citation_markers,
+    validate_answer_citations,
+)
 from standards_rag.conversation_store import ConversationStore
-from standards_rag.models import Citation, StandardDocument
-from standards_rag.retrieval import InMemoryStandardsStore, SearchResult, resolve_document_pdf_path
+from standards_rag.design_guidance import (
+    DESIGN_GUIDANCE_CORPUS,
+    design_query_with_context,
+    design_sections_for_question,
+    is_design_guidance_question,
+)
+from standards_rag.library import canonical_issuing_body
+from standards_rag.models import Citation, SourceChunk, StandardDocument
+from standards_rag.retrieval import (
+    InMemoryStandardsStore,
+    SearchResult,
+    _tokens,
+    resolve_document_pdf_path,
+)
 from standards_rag.units import convert_measurement, extract_measurements, format_conversion
 
 if TYPE_CHECKING:
     from standards_rag.video import VideoTranscriptStore
 
 SPECIFIC_STANDARD_RE = re.compile(
-    r"\b(?:ASTM\s*)?[A-Z]\d{2,5}(?:/[A-Z]\d{2,5})?-\d{2,4}[A-Z]?\b|"
+    r"\b(?:ASTM\s*)?[A-Z]\d{2,5}(?:/[A-Z]?\d{2,5}[A-Z]?)?"
+    r"(?:[-–]\s*\d{2,4}[A-Z]?(?:\(\d{4}\))?)?\b|"
     r"\bISO\s+\d+(?:[-:]\d+)*(?::\d{4})?\b|"
-    r"\bBS\s+(?:EN\s+)?\d+(?:[-:]\d+)*(?::\d{4})?\b",
+    r"\bBS\s+(?:EN\s+)?\d+(?:[-:]\d+)*(?::\d{4})?\b|"
+    r"\b(?:GRI[-\s]*)?(?:GCL|GG|GM|GN|GC|GT|GS)\s*-?\s*\d+[A-Z]?\b",
     re.IGNORECASE,
 )
 PARTIAL_SUPPORT_SCORE_THRESHOLD = 0.08
+REWRITE_ATTEMPTS = 2
 DOMAIN_ANCHOR_TERMS = {
     "geotextile",
+    "geotextiles",
     "geosynthetic",
+    "geosynthetics",
     "geomembrane",
     "gcl",
     "soil",
@@ -42,6 +74,20 @@ DOMAIN_ANCHOR_TERMS = {
     "stabilization",
     "liner",
     "drainage",
+    "design",
+    "reinforcement",
+    "geogrid",
+    "geonet",
+    "gcl",
+    "geofoam",
+    "geocomposite",
+    "filtration",
+    "separation",
+    "road",
+    "wall",
+    "slope",
+    "reservoir",
+    "landfill",
     "astm",
     "standard",
 }
@@ -56,6 +102,9 @@ class ChatResponse:
     follow_up_suggestions: list[str] = field(default_factory=list)
     videos: list[dict[str, object]] = field(default_factory=list)
     video_suggestions: list[dict[str, object]] = field(default_factory=list)
+    # The reader level the answer was written for. None on refusals and
+    # clarifying questions, which have no sources to re-explain.
+    level: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -66,6 +115,7 @@ class ChatResponse:
             "follow_up_suggestions": self.follow_up_suggestions,
             "videos": self.videos,
             "video_suggestions": self.video_suggestions,
+            "level": self.level,
         }
 
 
@@ -92,6 +142,7 @@ class StandardsRagEngine:
         self,
         store: InMemoryStandardsStore,
         *,
+        design_store: InMemoryStandardsStore | None = None,
         top_k: int = 6,
         min_score: float = 0.005,
         answer_rewriter: Callable[[str, str, list[Citation]], str] | None = None,
@@ -100,6 +151,7 @@ class StandardsRagEngine:
         title_generator: Callable[[str, str], str] | None = None,
     ) -> None:
         self.store = store
+        self.design_store = design_store or InMemoryStandardsStore()
         self.top_k = top_k
         self.min_score = min_score
         self.answer_rewriter = answer_rewriter
@@ -115,8 +167,14 @@ class StandardsRagEngine:
         conversation_id: str = "default",
         unit_preference: str | None = None,
         user_id: str | None = None,
+        attachments: list[Attachment] | None = None,
+        retrieval_focus: str = "testing",
+        answer_level: str = DEFAULT_ANSWER_LEVEL,
     ) -> ChatResponse:
         clean_question = question.strip()
+        attached = list(attachments or [])
+        focus = retrieval_focus if retrieval_focus in {"testing", "design", "both"} else "testing"
+        level = normalize_answer_level(answer_level) or DEFAULT_ANSWER_LEVEL
         if user_id and self.conversation_store:
             self._hydrate_history_from_store(user_id, conversation_id)
         if not clean_question:
@@ -126,7 +184,7 @@ class StandardsRagEngine:
                 needs_clarification=True,
             )
 
-        if not self.store.chunks:
+        if not self.store.chunks and not self.design_store.chunks:
             return self._remember(
                 conversation_id,
                 clean_question,
@@ -146,7 +204,37 @@ class StandardsRagEngine:
                 ),
             )
 
-        if self._should_clarify(clean_question):
+        if self.design_store.chunks and is_design_guidance_question(clean_question, focus):
+            design_response = self._answer_from_design_guidance(
+                clean_question,
+                focus=focus,
+                conversation_id=conversation_id,
+                unit_preference=unit_preference,
+                user_id=user_id,
+                attachments=attached,
+                level=level,
+            )
+            if design_response is not None:
+                return design_response
+
+        if not self.store.chunks:
+            return self._remember(
+                conversation_id,
+                clean_question,
+                ChatResponse(
+                    answer=(
+                        "No standards are loaded in this instance. Choose Design in Chat "
+                        "preferences or ask specifically about the design books."
+                    ),
+                    citations=[],
+                    needs_clarification=True,
+                ),
+            )
+
+        # An attached document is itself the subject, so the two guards that exist to
+        # stop us answering an unanchored question do not apply: "summarise this" and
+        # "does this comply?" are perfectly clear once a file is on the message.
+        if not attached and self._should_clarify(clean_question):
             return self._remember(
                 conversation_id,
                 clean_question,
@@ -164,7 +252,7 @@ class StandardsRagEngine:
                 ),
             )
 
-        if self._is_out_of_scope_query(clean_question):
+        if not attached and self._is_out_of_scope_query(clean_question):
             return self._remember(
                 conversation_id,
                 clean_question,
@@ -185,7 +273,36 @@ class StandardsRagEngine:
                 unit_preference=unit_preference,
             )
 
+        if (
+            not attached
+            and SPECIFIC_STANDARD_RE.search(clean_question)
+            and _document_ids_for_explicit_standard(clean_question, self.store.documents) is None
+        ):
+            return self._remember(
+                conversation_id,
+                clean_question,
+                ChatResponse(
+                    answer=(
+                        "The standard designation in that question is not present in the loaded "
+                        "library. I should not reconstruct its requirements from references in "
+                        "other documents or from general knowledge."
+                    ),
+                    citations=[],
+                    unsupported=True,
+                    follow_up_suggestions=[
+                        "Check the designation and revision, or ask an administrator to add the standard."
+                    ],
+                ),
+                user_id=user_id,
+                unit_preference=unit_preference,
+            )
+
         query, scoped_document_ids = self._contextual_query(clean_question, conversation_id)
+        # Search the library for what the attached document is about, not only for
+        # what the question spells out - a spec that names GM13 should pull GM13.
+        attachment_hint = retrieval_hint(attached, clean_question)
+        if attachment_hint:
+            query = f"{query}\n{attachment_hint}"
         route = _parse_method_family_route(clean_question)
         routed_document_ids = _document_ids_for_route(route, self.store.documents)
         search_document_ids = _merge_document_filters(scoped_document_ids, routed_document_ids)
@@ -207,7 +324,7 @@ class StandardsRagEngine:
                     results,
                 )
 
-        if not results:
+        if not results and not attached:
             n_chunks = len(self.store.chunks)
             hint = (
                 f"(The loaded index has {n_chunks} text chunks, but nothing matched this query strongly enough.) "
@@ -237,7 +354,29 @@ class StandardsRagEngine:
                 unit_preference=unit_preference,
             )
 
-        if self._needs_partial_clarification(clean_question, results):
+        if (
+            not attached
+            and SPECIFIC_STANDARD_RE.search(clean_question)
+            and _is_requirement_verification_question(clean_question)
+            and not _has_requirement_support(clean_question, results, self.store)
+        ):
+            return self._remember(
+                conversation_id,
+                clean_question,
+                ChatResponse(
+                    answer=(
+                        "The retrieved text for that standard does not establish the stated "
+                        "requirement. I should not treat absence from the retrieved evidence as "
+                        "proof that the full standard forbids or omits it."
+                    ),
+                    citations=[],
+                    unsupported=True,
+                ),
+                user_id=user_id,
+                unit_preference=unit_preference,
+            )
+
+        if not attached and self._needs_partial_clarification(clean_question, results):
             return self._remember(
                 conversation_id,
                 clean_question,
@@ -246,7 +385,11 @@ class StandardsRagEngine:
                 unit_preference=unit_preference,
             )
 
-        if _is_applicability_question(clean_question):
+        if not results:
+            # Attachment-only: the library turned up nothing, but the person's own
+            # document is right here, so answer from that rather than refusing.
+            response = ChatResponse(answer="", citations=[])
+        elif _is_applicability_question(clean_question):
             response = self._answer_applicability(
                 clean_question,
                 results,
@@ -262,7 +405,8 @@ class StandardsRagEngine:
         else:
             response = self._answer_direct(clean_question, results, unit_preference)
 
-        response = self._maybe_rewrite_answer(clean_question, response)
+        response = self._add_attachment_evidence(clean_question, response, attached)
+        response = self._maybe_rewrite_answer(clean_question, response, attached, level=level)
         response = self._verify_citations_in_answer(response)
         response = self._attach_videos(clean_question, response)
         return self._remember(
@@ -271,7 +415,153 @@ class StandardsRagEngine:
             response,
             user_id=user_id,
             unit_preference=unit_preference,
+            attachments=attached,
         )
+
+    def _answer_from_design_guidance(
+        self,
+        question: str,
+        *,
+        focus: str,
+        conversation_id: str,
+        unit_preference: str | None,
+        user_id: str | None,
+        attachments: list[Attachment],
+        level: str = DEFAULT_ANSWER_LEVEL,
+    ) -> ChatResponse | None:
+        history = self._history.get(conversation_id, [])
+        query = question
+        if history and _looks_like_follow_up(question):
+            query = f"{history[-1].question}\nFollow-up: {question}"
+
+        design_query, preferred_chapters = design_query_with_context(query)
+        preferred_sections = design_sections_for_question(query)
+        guidance_results = self.design_store.search(
+            design_query,
+            top_k=max(self.top_k * 4, 24),
+            min_score=0.003,
+        )
+        if not guidance_results:
+            return None
+
+        if preferred_chapters:
+            guidance_results.sort(
+                key=lambda result: (
+                    any(
+                        (result.chunk.section or "").startswith(section)
+                        for section in preferred_sections
+                    )
+                    if preferred_sections
+                    else True,
+                    result.chunk.metadata.get("chapter") in preferred_chapters,
+                    _prose_quality(result.chunk.text),
+                    result.score,
+                ),
+                reverse=True,
+            )
+
+        standards_results: list[SearchResult] = []
+        if focus == "both":
+            standards_results = self._standards_for_design_question(query)
+
+        selected_guidance: list[SearchResult] = []
+        seen_pages: set[tuple[str, int | None]] = set()
+        for result in guidance_results:
+            page_key = (result.document.document_id, result.chunk.page_start)
+            if page_key in seen_pages:
+                continue
+            seen_pages.add(page_key)
+            selected_guidance.append(result)
+            if len(selected_guidance) == 3:
+                break
+        cited_results = [*standards_results, *selected_guidance]
+        citations = _citations_from_results(cited_results)
+        marker = 1
+        sections: list[str] = []
+
+        if standards_results:
+            lines = []
+            for result in standards_results:
+                lines.append(f"- {_evidence_sentence(result)} [{marker}]")
+                marker += 1
+            sections.append("Current standards evidence:\n" + "\n".join(lines))
+
+        guidance_lines = []
+        for result in selected_guidance:
+            location = f", section {result.chunk.section}" if result.chunk.section else ""
+            guidance_lines.append(
+                f"- {result.document.title}{location}: {_evidence_sentence(result)} [{marker}]"
+            )
+            marker += 1
+        sections.append("Design guidance from the 2012 books:\n" + "\n".join(guidance_lines))
+
+        response = ChatResponse(
+            answer="\n\n".join(sections),
+            citations=citations,
+            follow_up_suggestions=[
+                "Ask for the worked example behind this design approach.",
+                "Ask which current standard supplies the required test property.",
+            ],
+        )
+        response = self._add_attachment_evidence(question, response, attachments)
+        response = self._maybe_rewrite_answer(question, response, attachments, level=level)
+        response = self._verify_citations_in_answer(response)
+        response = self._attach_videos(question, response)
+        return self._remember(
+            conversation_id,
+            question,
+            response,
+            user_id=user_id,
+            unit_preference=unit_preference,
+            attachments=attachments,
+        )
+
+    def _standards_for_design_question(self, query: str) -> list[SearchResult]:
+        mentioned_ids = _document_ids_for_explicit_standard(query, self.store.documents)
+        if mentioned_ids:
+            return self.store.search(
+                query,
+                top_k=1,
+                document_ids=mentioned_ids,
+                min_score=0.003,
+            )
+
+        candidates = self.store.search(
+            query,
+            top_k=max(self.top_k * 4, 24),
+            min_score=0.003,
+        )
+        generic = {
+            "about",
+            "design",
+            "designing",
+            "evaluate",
+            "geosynthetic",
+            "geotextile",
+            "geomembrane",
+            "liner",
+            "should",
+            "using",
+        }
+        significant_terms = {
+            term
+            for term in re.findall(r"[a-z]{4,}", query.lower())
+            if term not in generic
+        }
+        best_by_document: dict[str, tuple[int, SearchResult]] = {}
+        for result in candidates:
+            title = result.document.title.lower()
+            overlap = sum(term in title for term in significant_terms)
+            current = best_by_document.get(result.document.document_id)
+            if current is None or (overlap, result.score) > (current[0], current[1].score):
+                best_by_document[result.document.document_id] = (overlap, result)
+
+        ranked = sorted(
+            best_by_document.values(),
+            key=lambda item: (item[0], item[1].score),
+            reverse=True,
+        )
+        return [ranked[0][1]] if ranked and ranked[0][0] > 0 else []
 
     def _search_with_relaxation(
         self, query: str, document_ids: set[str] | None
@@ -342,47 +632,200 @@ class StandardsRagEngine:
                         break
         return merged
 
+    def _add_attachment_evidence(
+        self,
+        question: str,
+        response: ChatResponse,
+        attachments: list[Attachment],
+    ) -> ChatResponse:
+        """Append the relevant parts of the person's own document to the draft.
+
+        Appended, never prepended: the library excerpts already carry markers
+        ``[1]…[n]`` and the attachment's continue from there, so no renumbering is
+        needed and the standards keep the leading position in the evidence.
+
+        Selection is lexical and bounded, so this adds one bounded block of prompt
+        text to the answer call that was already going to run - no second model call
+        and no embedding.
+        """
+        if not attachments:
+            return response
+
+        blocks: list[str] = []
+        citations = list(response.citations)
+        for attachment in attachments:
+            passages = select_passages(attachment, question)
+            if not passages:
+                continue
+            lines = []
+            for offset, chunk in enumerate(passages):
+                marker = len(citations) + offset + 1
+                where = f", page {chunk.page_start}" if chunk.page_start else ""
+                lines.append(f"- ({attachment.file_name}{where}) {passage_text(chunk)} [{marker}]")
+            citations.extend(attachment_citations(attachment, passages))
+            blocks.append(
+                f"From the document the user attached ({attachment.file_name}):\n"
+                + "\n".join(lines)
+            )
+
+        if not blocks:
+            return response
+
+        evidence = "\n\n".join(blocks)
+        if response.answer.strip():
+            answer = f"{response.answer.rstrip()}\n\n{evidence}"
+        else:
+            answer = (
+                "Nothing in the standards library matched this question, so the answer below "
+                "rests only on the attached document.\n\n" + evidence
+            )
+        return replace(response, answer=answer, citations=citations, unsupported=False)
+
     def _verify_citations_in_answer(self, response: ChatResponse) -> ChatResponse:
         if response.unsupported or response.needs_clarification or not response.citations:
             return response
         if response.answer.startswith("There are multiple context-dependent meanings/usages"):
             return response
 
-        answer, citations = validate_answer_citations(
-            response.answer, response.citations, self.store.chunks
-        )
-        return ChatResponse(
-            answer=answer,
-            citations=citations,
-            unsupported=response.unsupported,
-            needs_clarification=response.needs_clarification,
-            follow_up_suggestions=response.follow_up_suggestions,
-        )
+        chunks = dict(self.store.chunks)
+        chunks.update(self.design_store.chunks)
+        answer, citations = validate_answer_citations(response.answer, response.citations, chunks)
+        return replace(response, answer=answer, citations=citations)
 
-    def _maybe_rewrite_answer(self, question: str, response: ChatResponse) -> ChatResponse:
-        if not self.answer_rewriter:
-            return response
+    def _maybe_rewrite_answer(
+        self,
+        question: str,
+        response: ChatResponse,
+        attachments: list[Attachment] | None = None,
+        *,
+        level: str = DEFAULT_ANSWER_LEVEL,
+    ) -> ChatResponse:
         if response.unsupported or response.needs_clarification or not response.citations:
+            return response
+        response = replace(response, level=level)
+        if not self.answer_rewriter:
             return response
         if response.answer.startswith("There are multiple context-dependent meanings/usages"):
             return response
 
-        try:
-            rewritten = self.answer_rewriter(response.answer, question, response.citations)
-        except Exception:
-            return response
+        draft = response.answer
+        if level == "advanced":
+            # The draft carries one sentence per excerpt, which is enough to explain
+            # but not to give the conditions and limits a specialist asks for.
+            draft = f"{draft}\n\n{self._excerpt_appendix(response.citations)}"
+        # A second try costs one more call only when the first rewrite fails the
+        # citation checks, and is far better than showing the raw excerpts.
+        for attempt in range(REWRITE_ATTEMPTS):
+            rewritten = self._grounded_rewrite(
+                draft,
+                question,
+                response.citations,
+                trim=attempt == REWRITE_ATTEMPTS - 1,
+                attachments=[attachment.file_name for attachment in attachments or []],
+                level=level,
+            )
+            if rewritten:
+                return replace(response, answer=rewritten)
+        return response
 
-        if not rewritten.strip():
-            return response
+    def rewrite_for_level(
+        self,
+        question: str,
+        answer: str,
+        citations: list[Citation],
+        level: str,
+        *,
+        attachment_names: list[str] | None = None,
+    ) -> str | None:
+        """Re-explain an answer already given for a different reader.
 
-        cleaned = _strip_trailing_sources_footer(rewritten.strip())
-        return ChatResponse(
-            answer=cleaned,
-            citations=response.citations,
-            unsupported=response.unsupported,
-            needs_clarification=response.needs_clarification,
-            follow_up_suggestions=response.follow_up_suggestions,
+        Works from the same citations, so the sources stay put and only the depth
+        of explanation moves: no new retrieval, no new facts. Returns None when no
+        rewrite survives the citation checks, rather than showing raw excerpts.
+        """
+        if not self.answer_rewriter or not citations or not answer.strip():
+            return None
+        level = normalize_answer_level(level) or DEFAULT_ANSWER_LEVEL
+        # A succinct answer needs less of each excerpt; handing over all of it pulls
+        # the writer back into the detail that version should leave out.
+        excerpt_chars = {"beginner": 500, "intermediate": 1000, "advanced": 1600}[level]
+        draft = (
+            "Answer already given (each [n] marker is checked against its excerpt):\n"
+            f"{answer.strip()}\n\n"
+            f"{self._excerpt_appendix(citations, max_chars=excerpt_chars)}"
         )
+        for attempt in range(REWRITE_ATTEMPTS):
+            rewritten = self._grounded_rewrite(
+                draft,
+                question,
+                citations,
+                trim=attempt == REWRITE_ATTEMPTS - 1,
+                attachments=attachment_names or [],
+                level=level,
+                rephrase=True,
+            )
+            if rewritten:
+                return rewritten
+        return None
+
+    def _grounded_rewrite(
+        self,
+        draft: str,
+        question: str,
+        citations: list[Citation],
+        *,
+        trim: bool = False,
+        **options: object,
+    ) -> str | None:
+        """One rewriter call, kept only if every marker still holds up.
+
+        With ``trim`` (the last try), sentences whose marker does not hold up are
+        removed rather than failing the whole answer; what remains goes through
+        the same checks and must still cite something.
+        """
+        if not self.answer_rewriter:
+            return None
+        try:
+            rewritten = self.answer_rewriter(draft, question, citations, **options)
+        except Exception:
+            return None
+        cleaned = _strip_trailing_sources_footer((rewritten or "").strip())
+        if not cleaned:
+            return None
+        chunks = dict(self.store.chunks)
+        chunks.update(self.design_store.chunks)
+        cleaned = attach_missing_markers(cleaned, citations, chunks)
+        if trim and unsupported_citation_markers(cleaned, citations, chunks):
+            cleaned = drop_unsupported_sentences(cleaned, citations, chunks)
+            if not CITE_MARKER.search(cleaned):
+                return None
+        if unsupported_citation_markers(cleaned, citations, chunks):
+            return None
+        if uncited_standard_claims(cleaned):
+            return None
+        return cleaned
+
+    def _excerpt_appendix(self, citations: list[Citation], *, max_chars: int = 1600) -> str:
+        """The cited excerpts in full, numbered to match the answer's markers."""
+        lines = ["Full text of the cited excerpts:"]
+        for index, citation in enumerate(citations, start=1):
+            chunk = self.store.chunks.get(citation.chunk_id) or self.design_store.chunks.get(
+                citation.chunk_id
+            )
+            text = " ".join(((chunk.text if chunk else "") or citation.quote or "").split())
+            if len(text) > max_chars:
+                text = text[:max_chars].rsplit(" ", 1)[0] + " …"
+            where = ", ".join(
+                part
+                for part in (
+                    citation.standard_id,
+                    f"Section {citation.section}" if citation.section else "",
+                    citation.page_label if citation.page_start is not None else "",
+                )
+                if part
+            )
+            lines.append(f"[{index}] ({where}) {text}")
+        return "\n".join(lines)
 
     def _plan_applicability_retrieval(
         self,
@@ -599,6 +1042,15 @@ class StandardsRagEngine:
     ) -> ChatResponse:
         """Applicability template when method-family routing is active; keeps exclusions on primary methods only."""
         primary_bases = _ordered_primary_bases(route)
+        enriched_results = list(results)
+        enriched_chunk_ids = {result.chunk.chunk_id for result in enriched_results}
+        for base in primary_bases:
+            for document_id in _document_ids_for_canonical_base(self.store, base):
+                for wanted in ("scope", "significance"):
+                    hit = _section_result_from_store(self.store, document_id, wanted)
+                    if hit is not None and hit.chunk.chunk_id not in enriched_chunk_ids:
+                        enriched_results.append(hit)
+                        enriched_chunk_ids.add(hit.chunk.chunk_id)
 
         missing: list[str] = []
         applicable_rows: list[tuple[SearchResult, SearchResult, str | None]] = []
@@ -612,9 +1064,16 @@ class StandardsRagEngine:
                 continue
             family = _family_for_canonical_base(base)
             label = _METHOD_FAMILY_LABELS.get(family) if family else None
-            scope_hit = _best_section_hit(flat, "scope") or _fallback_section_hit(flat, "scope")
-            significance_hit = _best_section_hit(flat, "significance") or _fallback_section_hit(
-                flat, "significance"
+            document_id = flat[0].document.document_id
+            scope_hit = (
+                _section_result_from_store(self.store, document_id, "scope")
+                or _best_section_hit(flat, "scope")
+                or _fallback_section_hit(flat, "scope")
+            )
+            significance_hit = (
+                _section_result_from_store(self.store, document_id, "significance")
+                or _best_section_hit(flat, "significance")
+                or _fallback_section_hit(flat, "significance")
             )
             if scope_hit and significance_hit:
                 applicable_rows.append((scope_hit, significance_hit, label))
@@ -659,7 +1118,7 @@ class StandardsRagEngine:
         for base in primary_bases:
             pool = [
                 r
-                for r in results
+                for r in enriched_results
                 if _canonical_method_base(r.document.standard_id) == base
                 and _material_exclusion_evidence_hit(r, base)
             ]
@@ -720,7 +1179,7 @@ class StandardsRagEngine:
         lines.append("\nWhy values may not translate directly into field design values:")
         design_any = False
         for base in primary_bases:
-            dl = _best_design_limit_result_for_base(results, base)
+            dl = _best_design_limit_result_for_base(enriched_results, base)
             if dl:
                 design_any = True
                 canon = _canonical_method_base(dl.document.standard_id)
@@ -775,16 +1234,33 @@ class StandardsRagEngine:
         results: list[SearchResult],
         unit_preference: str | None,
     ) -> ChatResponse:
-        citations = _citations_from_results(results[:3])
+        selected = sorted(
+            results,
+            key=lambda result: _direct_evidence_rank(question, result),
+            reverse=True,
+        )[:3]
+        if _is_scope_lookup(question):
+            document_ids = list(dict.fromkeys(result.document.document_id for result in results))
+            scope_results = [
+                scoped
+                for document_id in document_ids
+                if (scoped := _section_result_from_store(self.store, document_id, "scope"))
+                is not None
+            ]
+            selected = (scope_results or results[:1])[:2]
+        elif _is_value_lookup(question):
+            selected = selected[:1]
+
+        citations = _citations_from_results(selected)
         evidence_lines = [
             f"{_evidence_sentence(result)} [{index}]"
-            for index, result in enumerate(results[:3], start=1)
+            for index, result in enumerate(selected, start=1)
         ]
         answer = "The loaded standards support the following answer:\n\n" + "\n".join(
             f"- {line}" for line in evidence_lines
         )
 
-        unit_note = _unit_note(results, unit_preference)
+        unit_note = _unit_note(selected, unit_preference)
         if unit_note:
             answer += f"\n\nUnit note: {unit_note}"
 
@@ -798,10 +1274,25 @@ class StandardsRagEngine:
         )
 
     def _answer_find(self, question: str, results: list[SearchResult]) -> ChatResponse:
-        del question
+        title_scores = {
+            result.document.document_id: _document_title_overlap(question, result.document)
+            for result in results
+        }
+        best_title_score = max(title_scores.values(), default=0)
+        if best_title_score >= 2:
+            title_floor = max(2, best_title_score - 1)
+            results = [
+                result
+                for result in results
+                if title_scores[result.document.document_id] >= title_floor
+            ]
         by_document: dict[str, SearchResult] = {}
         for result in results:
-            by_document.setdefault(result.document.document_id, result)
+            document_id = result.document.document_id
+            by_document.setdefault(
+                document_id,
+                _section_result_from_store(self.store, document_id, "scope") or result,
+            )
         citations = _citations_from_results(by_document.values())
         lines = []
         for index, result in enumerate(by_document.values(), start=1):
@@ -826,7 +1317,6 @@ class StandardsRagEngine:
         results: list[SearchResult],
         unit_preference: str | None,
     ) -> ChatResponse:
-        del question
         grouped: dict[str, list[SearchResult]] = {}
         for result in results:
             grouped.setdefault(result.document.document_id, []).append(result)
@@ -841,7 +1331,11 @@ class StandardsRagEngine:
         comparison_lines = []
         cited_results: list[SearchResult] = []
         for index, group_results in enumerate(grouped.values(), start=1):
-            best = group_results[0]
+            document_id = group_results[0].document.document_id
+            best = (
+                _section_result_from_store(self.store, document_id, "scope")
+                or max(group_results, key=lambda item: _direct_evidence_rank(question, item))
+            )
             cited_results.append(best)
             comparison_lines.append(
                 f"- {best.document.standard_id}: {_evidence_sentence(best)} [{index}]"
@@ -941,9 +1435,11 @@ class StandardsRagEngine:
 
         target_bodies = _detect_body_targeting(question, prior_bodies, all_bodies)
         body_ids = _document_ids_for_bodies(target_bodies, documents)
+        mentioned_ids = _document_ids_for_explicit_standard(question, documents)
+        initial_scope = _merge_document_filters(body_ids, mentioned_ids)
 
         if not history or SPECIFIC_STANDARD_RE.search(question):
-            return question, body_ids
+            return question, initial_scope
 
         if not _looks_like_follow_up(question):
             return question, body_ids
@@ -1021,6 +1517,7 @@ class StandardsRagEngine:
         *,
         user_id: str | None = None,
         unit_preference: str | None = None,
+        attachments: list[Attachment] | None = None,
     ) -> ChatResponse:
         self._history.setdefault(conversation_id, []).append(
             _ConversationTurn(question=question, answer=response.answer, citations=response.citations)
@@ -1032,8 +1529,12 @@ class StandardsRagEngine:
                 question=question,
                 answer=response.answer,
                 citations=[citation.to_dict() for citation in response.citations],
+                level=response.level,
                 unit_preference=unit_preference,
                 title_generator=self.title_generator,
+                # Name only - the document text is never persisted. Reopening the
+                # chat shows what was attached without keeping a copy of it.
+                attachments=[attachment.to_dict() for attachment in attachments or []],
             )
         return response
 
@@ -1199,6 +1700,11 @@ def _citations_from_results(results: list[SearchResult] | tuple[SearchResult, ..
                 quote=_evidence_sentence(result, max_chars=240),
                 pdf_url=_document_pdf_url(result.document),
                 source_url=_document_source_url(result.document),
+                source_kind=(
+                    "design_guidance"
+                    if result.document.metadata.get("corpus_kind") == DESIGN_GUIDANCE_CORPUS
+                    else "library"
+                ),
             )
         )
     return citations
@@ -1214,18 +1720,80 @@ def _evidence_sentence(result: SearchResult, *, max_chars: int = 360) -> str:
         not in {"standard", "method", "practice", "loaded"}
     }
     best = ""
-    best_score = 0
+    best_score = -1
     for sentence in sentences:
         lowered = sentence.lower()
         score = sum(1 for term in preferred_terms if term in lowered)
+        if sentence.rstrip().endswith("?"):
+            score -= 2
         if score > best_score:
             best = sentence.strip()
             best_score = score
     if not best:
         best = result.chunk.text.replace("\n", " ").strip()
     if len(best) > max_chars:
-        return best[: max_chars - 3].rstrip() + "..."
+        return _excerpt_around_terms(best, preferred_terms, max_chars=max_chars)
     return best
+
+
+def _direct_evidence_rank(question: str, result: SearchResult) -> float:
+    """Favor answer-bearing passages over references, revision logs, and boilerplate."""
+    snippet = _evidence_sentence(result, max_chars=500)
+    lowered = _normalized_extracted_text(snippet).lower()
+    score = result.score + 0.4 * _question_sentence_overlap(question, snippet)
+
+    full_text = _normalized_extracted_text(result.chunk.text).lower()
+    if "referenced documents" in full_text:
+        score -= 1.5
+    if "adoption and revision schedule" in full_text:
+        score -= 1.5
+    if "takes no position respecting the validity of any patent rights" in full_text:
+        score -= 2.5
+    if "downloaded/printed by" in lowered:
+        score -= 1.0
+
+    question_lower = question.lower()
+    asks_for_value = any(
+        marker in question_lower
+        for marker in ("how much", "what value", "what content", "minimum", "maximum", "range")
+    )
+    if asks_for_value and re.search(r"\d", snippet):
+        score += 0.6
+    if "content" in question_lower and "%" in snippet and "content" in lowered:
+        score += 2.0
+    return score
+
+
+def _excerpt_around_terms(text: str, terms: set[str], *, max_chars: int) -> str:
+    """Keep the relevant part of a long table/paragraph instead of its opening columns."""
+    compact = re.sub(r"\s+", " ", text).strip()
+    if len(compact) <= max_chars:
+        return compact
+
+    lowered = compact.lower()
+    positions = [lowered.find(term) for term in terms if term and lowered.find(term) >= 0]
+    if not positions:
+        return compact[: max_chars - 3].rstrip() + "..."
+
+    best_start = 0
+    best_score = -1
+    for position in positions:
+        start = max(position - max_chars // 10, 0)
+        end = min(start + max_chars, len(compact))
+        start = max(end - max_chars, 0)
+        window = lowered[start:end]
+        score = sum(1 for term in terms if term and term in window)
+        if score > best_score:
+            best_score = score
+            best_start = start
+
+    end = min(best_start + max_chars, len(compact))
+    snippet = compact[best_start:end].strip()
+    if best_start:
+        snippet = "..." + snippet.lstrip(" ,;:")
+    if end < len(compact):
+        snippet = snippet.rstrip(" ,;:") + "..."
+    return snippet
 
 
 def _top_scoring_sentence(text: str, keywords: tuple[str, ...], *, max_chars: int = 360) -> str:
@@ -1262,6 +1830,18 @@ def _faceted_sentence_for_design_limit(result: SearchResult, canonical_base: str
                 "shear",
             )
         case "D5887":
+            normalized = re.sub(r"\s+", " ", _normalized_extracted_text(result.chunk.text))
+            for sentence in re.split(r"(?<=[.!?])\s+", normalized):
+                lowered = sentence.lower()
+                if any(
+                    phrase in lowered
+                    for phrase in (
+                        "not considered to be representative",
+                        "does not provide a flux value",
+                        "not provide a flux value",
+                    )
+                ):
+                    return sentence.strip()
             keywords = (
                 "index",
                 "flux",
@@ -1281,7 +1861,7 @@ def _faceted_sentence_for_exclusion_material(result: SearchResult, canonical_bas
     match canonical_base:
         case "D5321":
             keywords = ("exclude", "excluded", "gcl", "geosynthetic clay", "clay liner")
-        case "D5887":
+        case "D5887" | "D6766":
             keywords = (
                 "exclude",
                 "excluded",
@@ -1319,6 +1899,8 @@ def _document_source_url(document: StandardDocument) -> str | None:
     ``compass.astm.org/content-search/?content=D5721``). Anything else falls back
     to the inline PDF (``source_url`` is None).
     """
+    if document.metadata.get("corpus_kind") == DESIGN_GUIDANCE_CORPUS:
+        return None
     body = (document.issuing_body or "").upper()
     if body == "GRI":
         return "https://geosynthetic-institute.org/member.html"
@@ -1331,6 +1913,61 @@ def _document_source_url(document: StandardDocument) -> str | None:
 
 def _chunk_section_type(result: SearchResult) -> str:
     return str(result.chunk.metadata.get("section_type", "other"))
+
+
+def _normalized_extracted_text(value: str) -> str:
+    return (
+        value.replace("ﬁ", "fi")
+        .replace("ﬂ", "fl")
+        .replace("ﬀ", "ff")
+        .replace("ﬃ", "ffi")
+        .replace("ﬄ", "ffl")
+    )
+
+
+def _section_result_from_store(
+    store: InMemoryStandardsStore,
+    document_id: str,
+    wanted: str,
+) -> SearchResult | None:
+    """Find an explicit Scope/Significance heading even when ingest metadata missed it."""
+    if wanted == "scope":
+        pattern = re.compile(r"(?:^|\n)\s*1\.?\s*scope\b", re.IGNORECASE)
+        matched_terms = ("scope", "cover", "covers", "measure", "measurement", "applies")
+    elif wanted == "significance":
+        pattern = re.compile(
+            r"(?:^|\n)\s*\d+\.?\s*significance(?:\s+and\s+use)?\b",
+            re.IGNORECASE,
+        )
+        matched_terms = (
+            "significance",
+            "applies",
+            "provides",
+            "yields",
+            "design",
+            "conditions",
+        )
+    else:
+        return None
+
+    candidates: list[tuple[int, int, SourceChunk]] = []
+    for chunk in store.chunks.values():
+        if chunk.document_id != document_id:
+            continue
+        normalized = _normalized_extracted_text(chunk.text)
+        match = pattern.search(normalized)
+        if match:
+            candidates.append((chunk.order, match.start(), chunk))
+    if not candidates:
+        return None
+
+    _, _, chunk = min(candidates, key=lambda item: (item[0], item[1]))
+    return SearchResult(
+        chunk=chunk,
+        document=store.documents[document_id],
+        score=10.0,
+        matched_terms=matched_terms,
+    )
 
 
 def _best_by_document(results: list[SearchResult]) -> list[SearchResult]:
@@ -1421,14 +2058,16 @@ def _section_matches(result: SearchResult, section_type: str) -> bool:
 
 
 def _supports_exclusion_claim(result: SearchResult) -> bool:
-    text = result.chunk.text.lower()
+    text = re.sub(r"\s+", " ", _normalized_extracted_text(result.chunk.text).lower())
     return any(
         marker in text
         for marker in (
             "does not apply",
             "do not apply",
+            "not applicable",
             "excluded",
             "exclude",
+            "with the exception",
             "limited to",
             "only applies",
             "not intended",
@@ -1470,6 +2109,8 @@ _METHOD_FAMILY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "gcl_hydraulic_barrier": (
         "gcl hydraulic barrier",
         "hydraulic barrier",
+        "hydraulic performance",
+        "hydraulic conductivity",
         "barrier performance",
         "flux",
         "permeability",
@@ -1489,7 +2130,7 @@ _METHOD_FAMILY_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 _METHOD_FAMILY_TO_STANDARDS: dict[str, tuple[str, ...]] = {
     "interface_stability": ("D5321",),
-    "gcl_hydraulic_barrier": ("D5887",),
+    "gcl_hydraulic_barrier": ("D5887", "D6766"),
     "drainage_transmissivity": ("D4716",),
     "stress_crack_durability": ("D5397",),
 }
@@ -1583,11 +2224,20 @@ def _material_exclusion_evidence_hit(result: SearchResult, canonical_base: str) 
     """True when the excerpt looks like explicit material applicability / exclusion wording."""
     if not _supports_exclusion_claim(result):
         return False
-    text = result.chunk.text.lower()
+    text = re.sub(r"\s+", " ", _normalized_extracted_text(result.chunk.text).lower())
     if _PROCEDURE_ARTIFACT_TERMS_RE.search(text) and not _material_anchor_hit(text):
         return False
 
-    applicators_ph = ["limited to", "only applies", "only to", "applies only", "exclude", "excluded"]
+    applicators_ph = [
+        "limited to",
+        "only applies",
+        "only to",
+        "applies only",
+        "exclude",
+        "excluded",
+        "not applicable",
+        "with the exception",
+    ]
 
     def _clause_ok(snippet: str) -> bool:
         return any(marker in snippet for marker in applicators_ph)
@@ -1600,7 +2250,7 @@ def _material_exclusion_evidence_hit(result: SearchResult, canonical_base: str) 
                 phrase in text
                 for phrase in ("gcl", "geosynthetic clay", "clay liners", "clay liner", "liner (gcl)")
             )
-        case "D5887":
+        case "D5887" | "D6766":
             if not _clause_ok(text):
                 return False
             geo_back = "geotextile" in text and ("back" in text or "backing" in text)
@@ -1612,7 +2262,7 @@ def _material_exclusion_evidence_hit(result: SearchResult, canonical_base: str) 
 
 
 def _material_exclusion_strength(result: SearchResult, canonical_base: str) -> int:
-    t = result.chunk.text.lower()
+    t = re.sub(r"\s+", " ", _normalized_extracted_text(result.chunk.text).lower())
     score = 0
     for token in ("exclude", "excluded", "only applies", "only to", "applies only", "limited to"):
         if token in t:
@@ -1621,7 +2271,7 @@ def _material_exclusion_strength(result: SearchResult, canonical_base: str) -> i
         for ph in ("gcl", "geosynthetic clay", "clay liner", "clay liners"):
             if ph in t:
                 score += 4
-    elif canonical_base == "D5887":
+    elif canonical_base in {"D5887", "D6766"}:
         if "geomembrane" in t:
             score += 4
         if "geofilm" in t:
@@ -1660,9 +2310,13 @@ def _design_limitation_evidence_hit(result: SearchResult, canonical_base: str) -
         case "D5887":
             has_index_flux = "index" in text and ("flux" in text or "permeab" in text)
             transfers = ("not representative" in text or "not intended" in text or "prescribed" in text)
-            return (has_index_flux and transfers) or (
-                ("index" in text or "flux" in text) and ("design" in text or "field" in text)
+            explicit_design_limit = bool(
+                re.search(r"\bdesign\b|\bin-service\b|\bfield\b", text)
+            ) and any(
+                phrase in text
+                for phrase in ("does not provide", "not representative", "not intended")
             )
+            return (has_index_flux and transfers) or explicit_design_limit
         case _:
             return False
 
@@ -1862,7 +2516,102 @@ def _is_compare_question(question: str) -> bool:
 
 def _is_find_question(question: str) -> bool:
     lowered = question.lower()
-    return any(phrase in lowered for phrase in ["find", "which standard", "what standard", "relevant"])
+    return any(
+        phrase in lowered
+        for phrase in [
+            "find",
+            "which standard",
+            "which loaded standard",
+            "what standard",
+            "relevant",
+        ]
+    )
+
+
+def _is_scope_lookup(question: str) -> bool:
+    lowered = question.lower()
+    return (
+        "scope" in lowered
+        or "used for" in lowered
+        or ("what does" in lowered and any(word in lowered for word in ("cover", "measure")))
+    )
+
+
+def _is_value_lookup(question: str) -> bool:
+    lowered = question.lower()
+    return ("what" in lowered and "content" in lowered) or any(
+        marker in lowered
+        for marker in ("how much", "what value", "what content", "minimum", "maximum", "range")
+    )
+
+
+def _is_requirement_verification_question(question: str) -> bool:
+    lowered = question.lower().strip()
+    return bool(re.match(r"^(?:does|do|is|are|must|should)\b", lowered)) and any(
+        marker in lowered for marker in ("require", "required", "specify", "mandate", "shall")
+    )
+
+
+def _has_requirement_support(
+    question: str,
+    results: list[SearchResult],
+    store: InMemoryStandardsStore,
+) -> bool:
+    without_designations = SPECIFIC_STANDARD_RE.sub(" ", question)
+    generic = {
+        "astm",
+        "does",
+        "require",
+        "required",
+        "requirement",
+        "specify",
+        "specified",
+        "mandate",
+        "shall",
+        "standard",
+    }
+    terms = [term for term in _tokens(without_designations) if term not in generic]
+    if not terms:
+        return True
+
+    numeric_terms = {term for term in terms if any(character.isdigit() for character in term)}
+    document_ids = {result.document.document_id for result in results}
+    needed = max(2 if len(terms) > 1 else 1, (len(set(terms)) + 1) // 2)
+    for chunk in store.chunks.values():
+        if chunk.document_id not in document_ids:
+            continue
+        chunk_terms = set(_tokens(chunk.text))
+        if numeric_terms and not numeric_terms.issubset(chunk_terms):
+            continue
+        hits = 0
+        for term in set(terms):
+            if term in chunk_terms:
+                hits += 1
+                continue
+            if len(term) >= 6 and any(
+                len(candidate) >= 6 and candidate[:6] == term[:6] for candidate in chunk_terms
+            ):
+                hits += 1
+        if hits >= needed:
+            return True
+    return False
+
+
+def _document_title_overlap(question: str, document: StandardDocument) -> int:
+    generic = {
+        "loaded",
+        "standard",
+        "standards",
+        "method",
+        "methods",
+        "measure",
+        "measures",
+        "cover",
+        "covers",
+        "relevant",
+    }
+    query_terms = {term for term in _tokens(question) if term not in generic}
+    return len(query_terms & set(_tokens(document.title)))
 
 
 def _is_context_meaning_question(question: str, results: list[SearchResult]) -> bool:
@@ -1968,19 +2717,10 @@ _BODY_NEGATION_CUES = (
 )
 
 
-def _document_body(document: StandardDocument) -> str:
-    """Canonical issuing body, inferring GRI/ISO/ASTM for legacy docs stored as UNKNOWN."""
-    body = (document.issuing_body or "").upper()
-    if body in {"ASTM", "GRI", "ISO"}:
-        return body
-    sid = document.standard_id.upper().replace("ASTM", "").strip().lstrip("-_ ")
-    if sid.startswith("GRI") or re.match(r"^G[A-Z]\d", sid):
-        return "GRI"
-    if sid.startswith("ISO"):
-        return "ISO"
-    if re.match(r"^[A-Z]\d", sid):
-        return "ASTM"
-    return body or "UNKNOWN"
+# Canonical issuing body (inferring GRI/ISO/ASTM for legacy docs stored as UNKNOWN).
+# Shared with the admin document library so a newly uploaded standard is classified
+# for body-aware retrieval exactly as the bulk-ingested corpus is.
+_document_body = canonical_issuing_body
 
 
 def _detect_body_targeting(
@@ -2026,6 +2766,61 @@ def _document_ids_for_bodies(
         return None
     ids = {doc.document_id for doc in documents.values() if _document_body(doc) in bodies}
     return ids or None
+
+
+def _document_ids_for_explicit_standard(
+    question: str, documents: dict[str, StandardDocument]
+) -> set[str] | None:
+    mentioned_keys: set[str] = set()
+    for match in SPECIFIC_STANDARD_RE.finditer(question):
+        mentioned_keys.update(_standard_lookup_keys(match.group(0)))
+    if not mentioned_keys:
+        return None
+
+    matches: set[str] = set()
+    for document in documents.values():
+        if mentioned_keys & _standard_lookup_keys(document.standard_id):
+            matches.add(document.document_id)
+    return matches or None
+
+
+def _standard_lookup_keys(value: str) -> set[str]:
+    """Aliases used to match a designation with or without body/revision text.
+
+    People commonly type ``D4595`` for ``D4595-24`` and ``GM13`` for
+    ``GRI-GM13r``. Matching these aliases before retrieval keeps every answer and
+    citation inside the intended document family.
+    """
+    raw = (value or "").upper().strip()
+    raw = re.sub(r"^(?:ASTM|GRI)[-\s]*", "", raw)
+    compact = re.sub(r"[^A-Z0-9]", "", raw)
+    if not compact:
+        return set()
+
+    keys = {compact}
+    if compact.startswith("ISO"):
+        match = re.match(r"ISO(\d+)", compact)
+        if match:
+            keys.add(f"ISO{match.group(1)}")
+        return keys
+
+    astm = re.match(r"([A-Z]\d{2,5})(?=/|[-–\s(]|$)", raw)
+    if astm:
+        keys.add(astm.group(1))
+
+    gri = re.match(r"((?:GCL|GG|GM|GN|GC|GT|GS)\d+)([A-Z]?)", compact)
+    if gri:
+        keys.add(gri.group(1))
+        if gri.group(2):
+            keys.add(gri.group(1) + gri.group(2))
+    return keys
+
+
+def _prose_quality(text: str) -> int:
+    if not text:
+        return 0
+    letter_ratio = sum(character.isalpha() for character in text) / len(text)
+    return int(letter_ratio >= 0.6 and len(text) >= 100)
 
 
 def _focus_term(question: str) -> str:

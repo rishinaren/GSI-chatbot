@@ -24,7 +24,7 @@
         { "name": "COGNITO_REGION", "value": "us-east-1" },
         { "name": "DYNAMODB_CONVERSATIONS_TABLE", "value": "gsi-conversations" },
         { "name": "USE_OPENAI_ANSWER_REWRITER", "value": "1" },
-        { "name": "OPENAI_CHAT_MODEL", "value": "gpt-4o-mini" },
+        { "name": "OPENAI_CHAT_MODEL", "value": "gpt-6-luna" },
         { "name": "VIDEO_TRANSCRIPTS_PATH", "value": "/app/data/videos/transcripts.json" },
         { "name": "USE_PINECONE", "value": "1" },
         { "name": "PINECONE_INDEX", "value": "gsi" },

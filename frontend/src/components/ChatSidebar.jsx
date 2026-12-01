@@ -54,6 +54,16 @@ function ChevronLeft() {
   );
 }
 
+function LibraryIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H9v16H5.5A1.5 1.5 0 0 1 4 18.5z" />
+      <path d="M9 4h4.5A1.5 1.5 0 0 1 15 5.5v13A1.5 1.5 0 0 1 13.5 20H9z" />
+      <path d="M16.4 5.3l2.6.7a1.5 1.5 0 0 1 1 1.9l-3.4 12" />
+    </svg>
+  );
+}
+
 function SearchIcon() {
   return (
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -67,6 +77,15 @@ function ChatBubbleIcon() {
   return (
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M21 11.5a8.38 8.38 0 0 1-8.5 8.5 8.5 8.5 0 0 1-3.6-.8L3 21l1.9-5.4A8.38 8.38 0 0 1 4 12a8.5 8.5 0 0 1 17 -0.5z" />
+    </svg>
+  );
+}
+
+function SettingsIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.6v-.2h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1z" />
     </svg>
   );
 }
@@ -110,6 +129,9 @@ export default function ChatSidebar({
   userEmail,
   onSignOut,
   canSignOut,
+  canManageLibrary,
+  onOpenLibrary,
+  onOpenSettings,
 }) {
   const [activeTab, setActiveTab] = useState("chats");
   const [openProjectId, setOpenProjectId] = useState(null);
@@ -213,7 +235,6 @@ export default function ChatSidebar({
   return (
     <aside className="chat-sidebar">
       <div className="sidebar-brand">
-        <span className="sidebar-brand-dot" aria-hidden="true" />
         <span>GSI Chatbot</span>
       </div>
 
@@ -230,6 +251,13 @@ export default function ChatSidebar({
         <SearchIcon />
         Search chats
       </button>
+
+      {canManageLibrary ? (
+        <button type="button" className="sidebar-search-btn" onClick={onOpenLibrary}>
+          <LibraryIcon />
+          Admin portal
+        </button>
+      ) : null}
 
       <div className="sidebar-tabs" role="tablist">
         <button
@@ -365,11 +393,17 @@ export default function ChatSidebar({
 
       <div className="sidebar-footer">
         {userEmail ? <span className="sidebar-user" title={userEmail}>{userEmail}</span> : <span />}
-        {canSignOut ? (
-          <button type="button" className="text-btn" onClick={onSignOut}>
-            Sign out
+        <div className="sidebar-footer-actions">
+          <button type="button" className="text-btn sidebar-settings-btn" onClick={onOpenSettings}>
+            <SettingsIcon />
+            Settings
           </button>
-        ) : null}
+          {canSignOut ? (
+            <button type="button" className="text-btn" onClick={onSignOut}>
+              Sign out
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {menu ? (
