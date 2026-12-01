@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import { DEFAULT_ANSWER_LEVEL } from "../answerLevels";
+import { THEMES, applyTheme, getSavedTheme, saveTheme } from "../theme";
 import AnswerLevelSlider from "./AnswerLevelSlider";
 
 const OPTIONS = [
@@ -16,6 +17,8 @@ export default function ChatPreferencesModal({
   onClose,
 }) {
   const titleId = useId();
+  const themeLabelId = useId();
+  const [theme, setTheme] = useState(getSavedTheme);
   const [focus, setFocus] = useState(initialFocus || "both");
   const [level, setLevel] = useState(initialLevel || DEFAULT_ANSWER_LEVEL);
   const [saving, setSaving] = useState(false);
@@ -29,6 +32,15 @@ export default function ChatPreferencesModal({
     setLevel(initialLevel || DEFAULT_ANSWER_LEVEL);
   }, [initialLevel]);
 
+  useEffect(() => {
+    return () => applyTheme(getSavedTheme());
+  }, []);
+
+  function previewTheme(value) {
+    setTheme(value);
+    applyTheme(value);
+  }
+
   async function handleSubmit(event) {
     event.preventDefault();
     if (saving) return;
@@ -36,6 +48,7 @@ export default function ChatPreferencesModal({
     setError("");
     try {
       await onSave({ focus, level });
+      saveTheme(theme);
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "Could not save your preference.");
     } finally {
@@ -83,6 +96,29 @@ export default function ChatPreferencesModal({
         <p className="sr-only" aria-live="polite">{selectedLabel} selected.</p>
 
         <AnswerLevelSlider value={level} onChange={setLevel} />
+
+        {!onboarding ? (
+          <div className="theme-field" role="radiogroup" aria-labelledby={themeLabelId}>
+            <span id={themeLabelId} className="level-field-label">Appearance</span>
+            <div className="theme-options">
+              {THEMES.map((option) => (
+                <label
+                  key={option.value}
+                  className={`preference-option ${theme === option.value ? "selected" : ""}`}
+                >
+                  <span>{option.label}</span>
+                  <input
+                    type="radio"
+                    name="theme"
+                    value={option.value}
+                    checked={theme === option.value}
+                    onChange={() => previewTheme(option.value)}
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
+        ) : null}
 
         {error ? <p className="preference-error" role="alert">{error}</p> : null}
         <div className="preference-actions">
