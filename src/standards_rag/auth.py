@@ -147,6 +147,9 @@ def authenticate_bearer_token(
         membership_user = _membership_validator(token.strip())
         if membership_user is not None:
             return membership_user
+        if config.enabled:
+            # A raw Cognito token proves the password only, not the emailed code.
+            raise AuthError("Your session is invalid or has expired. Please sign in again.")
 
     if not config.enabled:
         return AuthenticatedUser(user_id="local-dev-user", email="dev@local")
