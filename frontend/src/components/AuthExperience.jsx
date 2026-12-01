@@ -147,7 +147,7 @@ export default function AuthExperience({ onSignedIn, connectionError = "" }) {
         email: email.trim(),
         password,
         name: name.trim() || null,
-        payment: { ...card },
+        payment: {},
       });
       if (result.access_token) {
         finishSignIn(result); // account already confirmed
