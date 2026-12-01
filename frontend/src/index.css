@@ -934,6 +934,19 @@ input {
   font-size: var(--fs-sm);
 }
 
+.theme-field {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.theme-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 9px;
+  margin-top: 12px;
+}
+
 .preference-actions {
   display: flex;
   align-items: center;
