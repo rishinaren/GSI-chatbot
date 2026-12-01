@@ -916,7 +916,7 @@ def _build_code_service_from_env(demo_mode: bool) -> EmailCodeService:
 
 
 def build_membership_service_from_env() -> MembershipService:
-    demo_mode = _bool_env("MEMBERSHIP_DEMO_MODE", True)
+    demo_mode = _bool_env("MEMBERSHIP_DEMO_MODE", False)
     return MembershipService(
         member_directory=_build_member_directory_from_env(),
         subscriber_auth=CognitoSubscriberAuth(),
