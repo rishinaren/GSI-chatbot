@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 
 PLAN = {
     "id": "gsi-chatbot-annual",
-    "name": "GSI Chatbot — Annual",
+    "name": "GSI Chatbot - Annual",
     "amount": 1200,
     "currency": "USD",
     "interval": "year",

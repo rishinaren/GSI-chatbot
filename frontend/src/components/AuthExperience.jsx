@@ -13,7 +13,7 @@ import { storeMembershipSession } from "../auth";
 
 // Fallback so the UI renders even if the config request fails.
 const FALLBACK_PLAN = {
-  name: "GSI Chatbot — Annual",
+  name: "GSI Chatbot - Annual",
   amount: 1200,
   currency: "USD",
   interval: "year",
@@ -228,10 +228,7 @@ export default function AuthExperience({ onSignedIn, connectionError = "" }) {
   return (
     <div className="auth-experience" role="dialog" aria-modal="true" aria-label="Sign in">
       <div className={`auth-shell ${step === "subscribe" ? "wide" : ""}`}>
-        <div className="auth-brand">
-          <span className="auth-brand-dot" />
-          GSI Chatbot
-        </div>
+        <div className="auth-brand">GSI Chatbot</div>
 
         {connectionError ? <div className="auth-error">{connectionError}</div> : null}
 
@@ -248,7 +245,6 @@ export default function AuthExperience({ onSignedIn, connectionError = "" }) {
                 <span className="auth-option-desc">
                   Your membership already includes access to the chatbot!
                 </span>
-                <span className="auth-option-cta">Continue →</span>
               </button>
 
               <button type="button" className="auth-option" onClick={() => goto("subscriber")}>
@@ -257,16 +253,14 @@ export default function AuthExperience({ onSignedIn, connectionError = "" }) {
                 <span className="auth-option-desc">
                   We&apos;ll email you a one-time code to finish signing in.
                 </span>
-                <span className="auth-option-cta">Continue →</span>
               </button>
 
-              <button type="button" className="auth-option featured" onClick={() => goto("subscribe")}>
+              <button type="button" className="auth-option" onClick={() => goto("subscribe")}>
                 <span className="auth-option-eyebrow">New here</span>
                 <span className="auth-option-title">Start your free trial</span>
                 <span className="auth-option-desc">
                   {priceLine} · 1-month free trial · cancel anytime.
                 </span>
-                <span className="auth-option-cta">Subscribe →</span>
               </button>
             </div>
           </div>
@@ -351,7 +345,7 @@ export default function AuthExperience({ onSignedIn, connectionError = "" }) {
             </p>
             {challenge?.demo_code ? (
               <div className="auth-demo-hint">
-                Demo mode — your code is <strong>{challenge.demo_code}</strong>
+                Demo mode: your code is <strong>{challenge.demo_code}</strong>
               </div>
             ) : null}
             {notice ? <div className="auth-notice">{notice}</div> : null}
@@ -435,7 +429,7 @@ export default function AuthExperience({ onSignedIn, connectionError = "" }) {
               <div className="auth-checkout">
                 <h1>Start your free trial</h1>
                 <p className="auth-subtitle">
-                  No charge today — your {plan.trial_days ? `${plan.trial_days}-day ` : ""}free trial starts
+                  No charge today. Your {plan.trial_days ? `${plan.trial_days}-day ` : ""}free trial starts
                   now. Cancel anytime before it ends.
                 </p>
                 <form className="auth-form" onSubmit={handleSubscribe}>
@@ -504,7 +498,7 @@ export default function AuthExperience({ onSignedIn, connectionError = "" }) {
                   </button>
                 </form>
                 <p className="auth-fineprint">
-                  Demo checkout — no card is charged and card details are not stored.
+                  Demo checkout: no card is charged and card details are not stored.
                 </p>
               </div>
             </div>
