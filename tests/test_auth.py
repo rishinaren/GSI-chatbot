@@ -61,5 +61,30 @@ class MembershipOnlySessionTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 401)
 
 
+class AuthRequiredWithoutCognitoTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.previous = auth._membership_validator
+        self.config = AuthConfig(required=True, user_pool_id=None, app_client_id=None, region=None)
+
+    def tearDown(self) -> None:
+        auth.register_membership_validator(self.previous)
+
+    def test_missing_header_is_refused(self) -> None:
+        with self.assertRaises(AuthError):
+            authenticate_bearer_token(None, config=self.config)
+
+    def test_unknown_token_is_refused(self) -> None:
+        for validator in (None, lambda token: None):
+            auth.register_membership_validator(validator)
+            with self.assertRaises(AuthError):
+                authenticate_bearer_token("Bearer anything", config=self.config)
+
+    def test_not_required_still_allows_local_dev(self) -> None:
+        auth.register_membership_validator(None)
+        local = AuthConfig(required=False, user_pool_id=None, app_client_id=None, region=None)
+        self.assertIsNone(authenticate_bearer_token(None, config=local))
+        self.assertEqual(authenticate_bearer_token("Bearer x", config=local).user_id, "local-dev-user")
+
+
 if __name__ == "__main__":
     unittest.main()

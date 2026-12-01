@@ -228,7 +228,7 @@ def create_app(
         user = current_user(request)
         if user is not None:
             return user
-        if auth_config.required and auth_config.enabled:
+        if auth_config.required:
             raise HTTPException(status_code=401, detail="Authentication required.")
         return AuthenticatedUser(user_id="local-dev-user", email="dev@local")
 
@@ -872,7 +872,7 @@ def create_app(
             user = authenticate_bearer_token(auth_header, config=auth_config)
         except AuthError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        if user is None and auth_config.required and auth_config.enabled:
+        if user is None and auth_config.required:
             raise HTTPException(status_code=401, detail="Authentication required.")
 
         decoded_document_id = unquote(document_id)
