@@ -78,7 +78,6 @@ export default function AdminPortal({ email, onExit, onSignOut }) {
     <div className="admin-shell">
       <nav className="admin-nav" aria-label="Admin sections">
         <div className="admin-nav-brand">
-          <span className="sidebar-brand-dot" aria-hidden="true" />
           <span>
             GSI <span className="admin-nav-brand-tag">Admin</span>
           </span>

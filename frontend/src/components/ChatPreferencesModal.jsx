@@ -3,34 +3,10 @@ import { DEFAULT_ANSWER_LEVEL } from "../answerLevels";
 import AnswerLevelSlider from "./AnswerLevelSlider";
 
 const OPTIONS = [
-  { value: "testing", label: "Testing with standards", icon: "testing" },
-  { value: "design", label: "Designing with geosynthetics", icon: "design" },
-  { value: "both", label: "Both testing and design", icon: "both" },
+  { value: "testing", label: "Testing with standards" },
+  { value: "design", label: "Designing with geosynthetics" },
+  { value: "both", label: "Both testing and design" },
 ];
-
-function FocusIcon({ name }) {
-  if (name === "testing") {
-    return (
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M9 3h6M10 3v5l-4.4 8.2A3.2 3.2 0 0 0 8.4 21h7.2a3.2 3.2 0 0 0 2.8-4.8L14 8V3" />
-        <path d="M7.3 14h9.4" />
-      </svg>
-    );
-  }
-  if (name === "design") {
-    return (
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <circle cx="12" cy="5" r="2" />
-        <path d="M12 7v4M12 11L5 20M12 11l7 9M7.7 16h8.6" />
-      </svg>
-    );
-  }
-  return (
-    <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M12 3l8 4-8 4-8-4zM4 12l8 4 8-4M4 17l8 4 8-4" />
-    </svg>
-  );
-}
 
 export default function ChatPreferencesModal({
   initialFocus,
@@ -80,11 +56,6 @@ export default function ChatPreferencesModal({
           </button>
         ) : null}
 
-        <div className="preference-brand">
-          <span className="sidebar-brand-dot" aria-hidden="true" />
-          GSI Chatbot
-        </div>
-        <p className="preference-eyebrow">{onboarding ? "Set up your chat" : "Chat preferences"}</p>
         <h1 id={titleId}>{onboarding ? "What brings you to GSI?" : "Choose your default focus"}</h1>
         <p className="preference-subtitle">
           Choose how you plan to use the chatbot. You can change this anytime in Settings.
@@ -97,7 +68,6 @@ export default function ChatPreferencesModal({
               key={option.value}
               className={`preference-option ${focus === option.value ? "selected" : ""}`}
             >
-              <span className="preference-option-icon"><FocusIcon name={option.icon} /></span>
               <span>{option.label}</span>
               <input
                 type="radio"
@@ -110,10 +80,7 @@ export default function ChatPreferencesModal({
           ))}
         </fieldset>
 
-        <p className="preference-selected" aria-live="polite">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6L9 17l-5-5" /></svg>
-          {selectedLabel} selected.
-        </p>
+        <p className="sr-only" aria-live="polite">{selectedLabel} selected.</p>
 
         <AnswerLevelSlider value={level} onChange={setLevel} />
 

@@ -235,7 +235,6 @@ export default function ChatSidebar({
   return (
     <aside className="chat-sidebar">
       <div className="sidebar-brand">
-        <span className="sidebar-brand-dot" aria-hidden="true" />
         <span>GSI Chatbot</span>
       </div>
 
