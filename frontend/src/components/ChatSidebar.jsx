@@ -64,6 +64,17 @@ function LibraryIcon() {
   );
 }
 
+function FormIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="5" y="4" width="14" height="17" rx="2" />
+      <path d="M9 4.5V3.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v1" />
+      <path d="M8.5 10.5l1.5 1.5 3-3" />
+      <path d="M8.5 16h7" />
+    </svg>
+  );
+}
+
 function SearchIcon() {
   return (
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -131,6 +142,8 @@ export default function ChatSidebar({
   canSignOut,
   canManageLibrary,
   onOpenLibrary,
+  canGiveFeedback,
+  onOpenFeedbackForm,
   onOpenSettings,
 }) {
   const [activeTab, setActiveTab] = useState("chats");
@@ -256,6 +269,13 @@ export default function ChatSidebar({
         <button type="button" className="sidebar-search-btn" onClick={onOpenLibrary}>
           <LibraryIcon />
           Admin portal
+        </button>
+      ) : null}
+
+      {canGiveFeedback ? (
+        <button type="button" className="sidebar-search-btn" onClick={onOpenFeedbackForm}>
+          <FormIcon />
+          Feedback form
         </button>
       ) : null}
 

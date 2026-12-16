@@ -43,7 +43,11 @@ from standards_rag.attachments import (
     AttachmentStore,
     read_attachment,
 )
-from standards_rag.feedback import FeedbackError, build_feedback_log_from_env
+from standards_rag.feedback import (
+    FeedbackError,
+    build_feedback_forms_from_env,
+    build_feedback_log_from_env,
+)
 from standards_rag.library import (
     KNOWN_BODIES,
     MAX_UPLOAD_BYTES,
@@ -213,6 +217,7 @@ def create_app(
     # written to the corpus. See ``attachments`` for why.
     attachment_store = AttachmentStore()
     feedback_log = build_feedback_log_from_env(conversation_store)
+    feedback_forms = build_feedback_forms_from_env()
     engine = StandardsRagEngine(
         store,
         design_store=design_store,
@@ -895,6 +900,30 @@ def create_app(
         """Every rated answer, grouped by the conversation it came from."""
         require_admin(request)
         return {"conversations": feedback_log.conversations(), **feedback_log.summary()}
+
+    @app.post("/feedback/form")
+    def submit_feedback_form(payload: dict[str, Any], request: FastAPIRequest) -> dict[str, object]:
+        """A beta tester's answers to the four questions about the chatbot."""
+        user = effective_user(request)
+        if not (beta_testers.is_beta_tester(user.email) or admins.is_admin(user.email)):
+            raise HTTPException(status_code=403, detail="Only beta testers can send this form.")
+        try:
+            record = feedback_forms.submit(
+                user_email=user.email or "",
+                accuracy=payload.get("accuracy"),
+                level_fit=payload.get("level_fit"),
+                usefulness=payload.get("usefulness"),
+                comment=str(payload.get("comment", "")),
+            )
+        except FeedbackError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        return {"recorded": True, "response_id": record.response_id, "created_at": record.created_at}
+
+    @app.get("/admin/feedback/forms")
+    def admin_feedback_forms(request: FastAPIRequest) -> dict[str, object]:
+        """Every feedback form a beta tester sent, newest first."""
+        require_admin(request)
+        return {"responses": feedback_forms.responses(), **feedback_forms.summary()}
 
     @app.get("/documents/{document_id}/pdf")
     def document_pdf(document_id: str, request: FastAPIRequest) -> FileResponse:
