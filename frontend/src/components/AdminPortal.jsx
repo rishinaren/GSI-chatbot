@@ -45,7 +45,7 @@ const SECTIONS = [
     label: "Feedback",
     icon: FeedbackIcon,
     title: "Feedback",
-    subtitle: "Answers people rated, and what they said about them.",
+    subtitle: "What beta testers told us, and answers people rated.",
   },
   {
     key: "access",

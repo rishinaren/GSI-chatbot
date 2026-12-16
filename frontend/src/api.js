@@ -326,6 +326,23 @@ export function getAdminFeedback() {
   return request("/admin/feedback");
 }
 
+export function getAdminFeedbackForms() {
+  return request("/admin/feedback/forms");
+}
+
+// A beta tester's answers to the feedback form.
+export function submitFeedbackForm({ accuracy, levelFit, usefulness, comment }) {
+  return request("/feedback/form", {
+    method: "POST",
+    body: JSON.stringify({
+      accuracy,
+      level_fit: levelFit,
+      usefulness,
+      comment: comment ?? "",
+    }),
+  });
+}
+
 // ---- Question attachments + answer feedback ----
 
 // The PDF is read server-side and held there for the session; the browser only

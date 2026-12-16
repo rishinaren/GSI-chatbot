@@ -218,3 +218,85 @@ class ReadingBackTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# The beta testers' feedback form
+# ---------------------------------------------------------------------------
+
+from decimal import Decimal  # noqa: E402
+
+from standards_rag.feedback import (  # noqa: E402
+    FORM_PARTITION,
+    FeedbackForms,
+    FormResponse,
+    InMemoryFormStore,
+)
+
+
+class FeedbackFormTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.forms = FeedbackForms(InMemoryFormStore())
+
+    def _send(self, **overrides):
+        answers = {
+            "user_email": "Tester@GATECH.edu",
+            "accuracy": 4,
+            "level_fit": "about_right",
+            "usefulness": 5,
+            "comment": "Could not find GRI GC14.",
+        }
+        answers.update(overrides)
+        return self.forms.submit(**answers)
+
+    def test_a_complete_form_is_recorded(self) -> None:
+        record = self._send()
+        self.assertEqual(record.user_email, "tester@gatech.edu")
+        self.assertEqual((record.accuracy, record.level_fit, record.usefulness), (4, "about_right", 5))
+        self.assertEqual(self.forms.responses()[0]["comment"], "Could not find GRI GC14.")
+
+    def test_scores_sent_as_text_are_accepted(self) -> None:
+        record = self._send(accuracy="3", usefulness=" 2 ")
+        self.assertEqual((record.accuracy, record.usefulness), (3, 2))
+
+    def test_a_missing_or_out_of_range_answer_is_refused(self) -> None:
+        for bad in ({"accuracy": None}, {"accuracy": 0}, {"usefulness": 6}, {"level_fit": "meh"}, {"usefulness": "x"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(FeedbackError):
+                    self._send(**bad)
+        self.assertEqual(self.forms.responses(), [])
+
+    def test_the_comment_is_optional_and_clipped(self) -> None:
+        self.assertEqual(self._send(comment="").comment, "")
+        self.assertLessEqual(len(self._send(comment="x" * 5000).comment), MAX_COMMENT_CHARS + 1)
+
+    def test_responses_come_back_newest_first_with_a_summary(self) -> None:
+        store = InMemoryFormStore()
+        store.add(FormResponse("a", "one@gatech.edu", 5, "about_right", 4, created_at="2026-12-15T10:00:00+00:00"))
+        store.add(FormResponse("b", "two@gatech.edu", 2, "too_brief", 3, created_at="2026-12-16T10:00:00+00:00"))
+        forms = FeedbackForms(store)
+        self.assertEqual([row["response_id"] for row in forms.responses()], ["b", "a"])
+        summary = forms.summary()
+        self.assertEqual(summary["count"], 2)
+        self.assertEqual(summary["accuracy_average"], 3.5)
+        self.assertEqual(summary["usefulness_average"], 3.5)
+        self.assertEqual(summary["level_fit_counts"], {"too_brief": 1, "about_right": 1, "too_detailed": 0})
+
+    def test_nothing_sent_reads_as_nothing(self) -> None:
+        summary = self.forms.summary()
+        self.assertEqual(summary["count"], 0)
+        self.assertIsNone(summary["accuracy_average"])
+
+    def test_rows_live_apart_from_answer_feedback(self) -> None:
+        item = FormResponse("r1", "t@gatech.edu", 4, "about_right", 5, created_at="2026-12-15T10:00:00+00:00").to_item()
+        self.assertEqual(item["user_id"], FORM_PARTITION)
+        self.assertNotEqual(FORM_PARTITION, "__feedback__")
+        self.assertTrue(item["conversation_id"].startswith("FORM#2026-12-15"))
+
+    def test_numbers_read_back_from_dynamodb_are_plain_ints(self) -> None:
+        record = FormResponse.from_item(
+            {"response_id": "r1", "user_email": "t@gatech.edu", "accuracy": Decimal("4"),
+             "level_fit": "too_detailed", "usefulness": Decimal("2"), "created_at": "2026-12-15T10:00:00+00:00"}
+        )
+        self.assertEqual((record.accuracy, record.usefulness), (4, 2))
+        self.assertIsInstance(record.to_dict()["accuracy"], int)

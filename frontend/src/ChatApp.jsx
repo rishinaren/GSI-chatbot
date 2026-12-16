@@ -8,6 +8,7 @@ import ChatSidebar from "./components/ChatSidebar";
 import AuthExperience from "./components/AuthExperience";
 import AdminPortal from "./components/AdminPortal";
 import ChatPreferencesModal from "./components/ChatPreferencesModal";
+import FeedbackFormModal from "./components/FeedbackFormModal";
 import MessageActions from "./components/MessageActions";
 import {
   ApiError,
@@ -191,6 +192,9 @@ function ChatApp() {
   const [followUpSuggestions, setFollowUpSuggestions] = useState([]);
   const [canManageLibrary, setCanManageLibrary] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
+  // Beta testers (and admins, so they can check it) get the feedback form.
+  const [canGiveFeedback, setCanGiveFeedback] = useState(false);
+  const [feedbackFormOpen, setFeedbackFormOpen] = useState(false);
   const [attachments, setAttachments] = useState([]);
   const [chatFocus, setChatFocus] = useState("");
   const [chatLevel, setChatLevel] = useState(DEFAULT_ANSWER_LEVEL);
@@ -259,8 +263,10 @@ function ChatApp() {
     try {
       const config = await getAdminConfig();
       setCanManageLibrary(Boolean(config.is_admin));
+      setCanGiveFeedback(Boolean(config.is_admin || config.is_beta_tester));
     } catch {
       setCanManageLibrary(false);
+      setCanGiveFeedback(false);
     }
   }
 
@@ -608,6 +614,8 @@ function ChatApp() {
         canSignOut={authed}
         canManageLibrary={authed && canManageLibrary}
         onOpenLibrary={() => setAdminOpen(true)}
+        canGiveFeedback={authed && canGiveFeedback}
+        onOpenFeedbackForm={() => setFeedbackFormOpen(true)}
         onOpenSettings={() => setPreferencesOpen(true)}
         onSignOut={() => {
           signOut();
@@ -663,6 +671,9 @@ function ChatApp() {
           onSave={saveChatPreferences}
           onClose={() => setPreferencesOpen(false)}
         />
+      ) : null}
+      {authed && feedbackFormOpen ? (
+        <FeedbackFormModal onClose={() => setFeedbackFormOpen(false)} />
       ) : null}
     </div>
   );

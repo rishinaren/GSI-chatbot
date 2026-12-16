@@ -324,7 +324,9 @@ except Exception:  # pragma: no cover
 
 
 @unittest.skipUnless(HAVE_TEST_CLIENT, "fastapi test client not installed")
-class AccessApiTests(unittest.TestCase):
+class _ApiCase(unittest.TestCase):
+    """Shared set-up: an in-memory app with member@gsi.org as the one admin."""
+
     ENV = {
         "MEMBERSHIP_DEMO_MODE": "1",
         "GSI_ADMIN_EMAILS": "member@gsi.org",
@@ -354,6 +356,9 @@ class AccessApiTests(unittest.TestCase):
         )
         return response.json() if response.status_code == 200 else response
 
+
+@unittest.skipUnless(HAVE_TEST_CLIENT, "fastapi test client not installed")
+class AccessApiTests(_ApiCase):
     def test_an_admin_can_make_someone_a_tester_and_see_them_listed(self) -> None:
         granted = self.client.post(
             "/admin/people", json={"email": "tester@gsi.org", "role": "beta_tester"}, headers=self.admin
@@ -391,4 +396,39 @@ class AccessApiTests(unittest.TestCase):
         response = self.client.post(
             "/admin/people", json={"email": "tester@gsi.org", "role": "owner"}, headers=self.admin
         )
+        self.assertEqual(response.status_code, 400)
+
+
+@unittest.skipUnless(HAVE_TEST_CLIENT, "fastapi test client not installed")
+class FeedbackFormApiTests(_ApiCase):
+    ANSWERS = {"accuracy": 4, "level_fit": "about_right", "usefulness": 5, "comment": "Good."}
+
+    def _tester_headers(self) -> dict[str, str]:
+        token = self._login("tester@gsi.org", "tester-pass-1")["access_token"]
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_only_testers_and_admins_can_send_the_form(self) -> None:
+        refused = self.client.post("/feedback/form", json=self.ANSWERS, headers=self._tester_headers())
+        self.assertEqual(refused.status_code, 403)
+
+        self.client.post(
+            "/admin/people", json={"email": "tester@gsi.org", "role": "beta_tester"}, headers=self.admin
+        )
+        sent = self.client.post("/feedback/form", json=self.ANSWERS, headers=self._tester_headers())
+        self.assertEqual(sent.status_code, 200, sent.text)
+
+        listing = self.client.get("/admin/feedback/forms", headers=self.admin).json()
+        self.assertEqual(listing["count"], 1)
+        self.assertEqual(listing["responses"][0]["user_email"], "tester@gsi.org")
+        self.assertEqual(listing["accuracy_average"], 4.0)
+
+    def test_testers_cannot_read_the_responses(self) -> None:
+        self.client.post(
+            "/admin/people", json={"email": "tester@gsi.org", "role": "beta_tester"}, headers=self.admin
+        )
+        response = self.client.get("/admin/feedback/forms", headers=self._tester_headers())
+        self.assertEqual(response.status_code, 403)
+
+    def test_an_incomplete_form_is_refused(self) -> None:
+        response = self.client.post("/feedback/form", json={"accuracy": 4}, headers=self.admin)
         self.assertEqual(response.status_code, 400)

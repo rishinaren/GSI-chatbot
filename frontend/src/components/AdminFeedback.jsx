@@ -3,7 +3,8 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
-import { getAdminFeedback } from "../api";
+import { getAdminFeedback, getAdminFeedbackForms } from "../api";
+import { FORM_QUESTIONS, LEVEL_FIT_OPTIONS, levelFitLabel } from "../feedbackForm";
 import { PageHead, useAdminData } from "./AdminLayout";
 import { formatDate } from "./AdminIcons";
 
@@ -16,11 +17,83 @@ function ratingLabel(rating) {
   return rating === "up" ? "Liked" : "Disliked";
 }
 
+// Both lists load together so the switch between them is instant.
+async function loadFeedback() {
+  const [answers, forms] = await Promise.all([getAdminFeedback(), getAdminFeedbackForms()]);
+  return { ...answers, forms };
+}
+
+function FormResponses({ forms }) {
+  const responses = forms?.responses ?? [];
+  if (!responses.length) {
+    return <p className="library-empty">No beta tester has sent the form yet.</p>;
+  }
+  const counts = forms.level_fit_counts ?? {};
+  const fitSummary = LEVEL_FIT_OPTIONS.filter((option) => counts[option.value])
+    .map((option) => `${counts[option.value]} ${option.label.toLowerCase()}`)
+    .join(" · ");
+
+  return (
+    <>
+      <div className="admin-stats">
+        <div className="admin-stat">
+          <span className="admin-stat-value">{forms.accuracy_average ?? "–"}</span>
+          <span className="admin-stat-label">Accuracy, out of 5</span>
+        </div>
+        <div className="admin-stat">
+          <span className="admin-stat-value">{forms.usefulness_average ?? "–"}</span>
+          <span className="admin-stat-label">Usefulness, out of 5</span>
+        </div>
+        <div className="admin-stat">
+          <span className="admin-stat-value">{counts.about_right ?? 0}</span>
+          <span className="admin-stat-label">Said the answer level was about right</span>
+          {fitSummary ? <span className="admin-stat-note">{fitSummary}</span> : null}
+        </div>
+      </div>
+
+      <div className="feedback-detail form-responses">
+        {responses.map((item) => (
+          <article key={item.response_id} className="feedback-entry">
+            <header className="feedback-entry-head">
+              <span className="feedback-entry-email">{item.user_email}</span>
+              <span className="feedback-entry-meta">{formatDate(item.created_at)}</span>
+            </header>
+            <dl className="form-answers">
+              <div>
+                <dt>{FORM_QUESTIONS.accuracy}</dt>
+                <dd>{item.accuracy} out of 5</dd>
+              </div>
+              <div>
+                <dt>{FORM_QUESTIONS.level_fit}</dt>
+                <dd>{levelFitLabel(item.level_fit)}</dd>
+              </div>
+              <div>
+                <dt>{FORM_QUESTIONS.usefulness}</dt>
+                <dd>{item.usefulness} out of 5</dd>
+              </div>
+            </dl>
+            <div className="feedback-field">
+              <div className="feedback-field-label">{FORM_QUESTIONS.comment}</div>
+              <p className="feedback-field-text">
+                {item.comment || <span className="feedback-none">Nothing added.</span>}
+              </p>
+            </div>
+          </article>
+        ))}
+      </div>
+    </>
+  );
+}
+
 export default function AdminFeedback({ head }) {
-  const { data, loading, error } = useAdminData(getAdminFeedback, "Could not load the feedback.");
+  const { data, loading, error } = useAdminData(loadFeedback, "Could not load the feedback.");
   const [openId, setOpenId] = useState("");
+  const [view, setView] = useState("");
 
   const conversations = data?.conversations ?? [];
+  const formCount = data?.forms?.count ?? 0;
+  // Open on whichever list has something in it, forms first.
+  const shown = view || (formCount || !conversations.length ? "forms" : "answers");
   const active =
     conversations.find((row) => row.conversation_id === openId) ?? conversations[0] ?? null;
 
@@ -48,10 +121,42 @@ export default function AdminFeedback({ head }) {
     );
   }
 
+  const switcher = (
+    <div className="library-chips feedback-views">
+      <button
+        type="button"
+        className={`library-chip ${shown === "forms" ? "active" : ""}`}
+        onClick={() => setView("forms")}
+      >
+        Feedback forms
+        <span className="library-chip-count">{formCount}</span>
+      </button>
+      <button
+        type="button"
+        className={`library-chip ${shown === "answers" ? "active" : ""}`}
+        onClick={() => setView("answers")}
+      >
+        Rated answers
+        <span className="library-chip-count">{data.total ?? 0}</span>
+      </button>
+    </div>
+  );
+
+  if (shown === "forms") {
+    return (
+      <>
+        <PageHead head={head} />
+        {switcher}
+        <FormResponses forms={data.forms} />
+      </>
+    );
+  }
+
   if (!conversations.length) {
     return (
       <>
         <PageHead head={head} />
+        {switcher}
         <p className="library-empty">Nobody has rated an answer yet.</p>
       </>
     );
@@ -63,6 +168,7 @@ export default function AdminFeedback({ head }) {
         head={head}
         sub={`${data.down_count} of ${data.total} rated answers were marked unhelpful.`}
       />
+      {switcher}
 
       <div className="feedback-split">
         <div className="feedback-tabs" role="tablist" aria-orientation="vertical">
