@@ -1,6 +1,6 @@
-"""Who may manage the document library, and how that list is changed.
+"""Who may manage the document library, who is beta testing, and how those lists change.
 
-Access has two layers, deliberately:
+Admin access has two layers, deliberately:
 
 * **Root admins** come from the ``GSI_ADMIN_EMAILS`` environment variable. They
   cannot be removed through the UI, so a mistaken revoke - or an empty table -
@@ -11,6 +11,11 @@ Access has two layers, deliberately:
   runtime, with no redeploy.
 
 Someone is an admin if they are in *either* layer.
+
+**Beta testers** are a second, separate list in the same table: accounts trying
+the chatbot before release. They are not admins. They only work on the test
+site: dev and main share one API, so sign-in from the live site's origin is
+refused for them (see ``live_site_origins``).
 
 Granting is deliberately not account creation: an email is only accepted once we
 can confirm it already belongs to a subscriber (Cognito) or a GSI member (the
@@ -32,6 +37,12 @@ logger = logging.getLogger(__name__)
 # "member:<email>" / "subscriber:<email>" / a Cognito sub, so this cannot collide.
 ADMIN_PARTITION = "__admins__"
 ADMIN_SORT_KEY_PREFIX = "ADMIN#"
+BETA_TESTER_PARTITION = "__beta_testers__"
+BETA_TESTER_SORT_KEY_PREFIX = "BETA#"
+
+# Dev and main share one API, so the browser's Origin header is the only thing
+# that tells the live site from the test site. Override with LIVE_SITE_ORIGINS.
+DEFAULT_LIVE_SITE_ORIGINS = "https://main.d1new0h0uf5on.amplifyapp.com"
 
 
 def _utc_now_iso() -> str:
@@ -56,11 +67,17 @@ class AdminRecord:
     granted_by: str = ""
     granted_at: str = field(default_factory=_utc_now_iso)
 
-    def to_item(self) -> dict[str, Any]:
+    def to_item(
+        self,
+        *,
+        partition: str = ADMIN_PARTITION,
+        prefix: str = ADMIN_SORT_KEY_PREFIX,
+        record_type: str = "admin",
+    ) -> dict[str, Any]:
         return {
-            "user_id": ADMIN_PARTITION,
-            "conversation_id": f"{ADMIN_SORT_KEY_PREFIX}{self.email}",
-            "record_type": "admin",
+            "user_id": partition,
+            "conversation_id": f"{prefix}{self.email}",
+            "record_type": record_type,
             "email": self.email,
             "granted_by": self.granted_by,
             "granted_at": self.granted_at,
@@ -111,34 +128,50 @@ class DynamoDBAdminStore:
     """Grants in the shared conversations table under a fixed partition.
 
     Reuses the existing table so no new infrastructure (or IAM resource) is
-    needed - the runtime role is already scoped to exactly this table.
+    needed - the runtime role is already scoped to exactly this table. The same
+    class holds beta testers, under their own partition.
     """
 
-    def __init__(self, *, table_name: str, region: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        table_name: str,
+        region: str | None = None,
+        partition: str = ADMIN_PARTITION,
+        prefix: str = ADMIN_SORT_KEY_PREFIX,
+        record_type: str = "admin",
+    ) -> None:
         try:
             import boto3
         except ImportError as exc:  # pragma: no cover
             raise RuntimeError("Install the optional 'aws' dependencies for DynamoDB storage.") from exc
 
         self.table_name = table_name
+        self._partition = partition
+        self._prefix = prefix
+        self._record_type = record_type
         self._resource = boto3.resource("dynamodb", region_name=region or os.getenv("AWS_REGION"))
         self._table = self._resource.Table(table_name)
 
     def list_admins(self) -> list[AdminRecord]:
         from boto3.dynamodb.conditions import Key
 
-        response = self._table.query(KeyConditionExpression=Key("user_id").eq(ADMIN_PARTITION))
+        response = self._table.query(KeyConditionExpression=Key("user_id").eq(self._partition))
         records = [AdminRecord.from_item(item) for item in response.get("Items", [])]
         return sorted((record for record in records if record.email), key=lambda r: r.email)
 
     def add_admin(self, record: AdminRecord) -> None:
-        self._table.put_item(Item=record.to_item())
+        self._table.put_item(
+            Item=record.to_item(
+                partition=self._partition, prefix=self._prefix, record_type=self._record_type
+            )
+        )
 
     def remove_admin(self, email: str) -> bool:
         response = self._table.delete_item(
             Key={
-                "user_id": ADMIN_PARTITION,
-                "conversation_id": f"{ADMIN_SORT_KEY_PREFIX}{normalize_email(email)}",
+                "user_id": self._partition,
+                "conversation_id": f"{self._prefix}{normalize_email(email)}",
             },
             ReturnValues="ALL_OLD",
         )
@@ -149,6 +182,19 @@ def build_admin_store_from_env() -> AdminStore:
     table_name = os.getenv("DYNAMODB_CONVERSATIONS_TABLE", "").strip()
     if table_name:
         return DynamoDBAdminStore(table_name=table_name, region=os.getenv("AWS_REGION"))
+    return InMemoryAdminStore()
+
+
+def build_beta_tester_store_from_env() -> AdminStore:
+    table_name = os.getenv("DYNAMODB_CONVERSATIONS_TABLE", "").strip()
+    if table_name:
+        return DynamoDBAdminStore(
+            table_name=table_name,
+            region=os.getenv("AWS_REGION"),
+            partition=BETA_TESTER_PARTITION,
+            prefix=BETA_TESTER_SORT_KEY_PREFIX,
+            record_type="beta_tester",
+        )
     return InMemoryAdminStore()
 
 
@@ -278,7 +324,14 @@ class AdminRegistry:
         """Everyone who can manage the library, roots first."""
         roots = sorted(root_admin_emails())
         rows: list[dict[str, Any]] = [
-            {"email": email, "source": "root", "removable": False, "granted_by": "", "granted_at": ""}
+            {
+                "email": email,
+                "role": "admin",
+                "source": "root",
+                "removable": False,
+                "granted_by": "",
+                "granted_at": "",
+            }
             for email in roots
         ]
         for record in self._store.list_admins():
@@ -287,6 +340,7 @@ class AdminRegistry:
             rows.append(
                 {
                     "email": record.email,
+                    "role": "admin",
                     "source": "granted",
                     "removable": True,
                     "granted_by": record.granted_by,
@@ -343,5 +397,108 @@ class AdminRegistry:
 def build_admin_registry_from_env(member_directory: Any | None = None) -> AdminRegistry:
     return AdminRegistry(
         build_admin_store_from_env(),
+        accounts=AccountDirectory(member_directory=member_directory),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Beta testers
+# ---------------------------------------------------------------------------
+
+
+def _clean_origin(origin: str | None) -> str:
+    return (origin or "").strip().rstrip("/").lower()
+
+
+def live_site_origins() -> set[str]:
+    raw = os.getenv("LIVE_SITE_ORIGINS", DEFAULT_LIVE_SITE_ORIGINS)
+    return {_clean_origin(part) for part in raw.split(",") if part.strip()}
+
+
+def is_live_site(origin: str | None) -> bool:
+    cleaned = _clean_origin(origin)
+    return bool(cleaned) and cleaned in live_site_origins()
+
+
+class BetaTesterRegistry:
+    """Accounts trying the chatbot before release.
+
+    There is no root layer here: an empty list only means nobody is testing, so
+    nothing can be locked out. Grants follow the admin rules - the account must
+    already exist - and any admin can add or remove a tester.
+    """
+
+    def __init__(self, store: AdminStore, *, accounts: AccountDirectory | None = None) -> None:
+        self._store = store
+        self._accounts = accounts or AccountDirectory()
+
+    def is_beta_tester(self, email: str | None) -> bool:
+        address = normalize_email(email)
+        if not address:
+            return False
+        try:
+            return any(record.email == address for record in self._store.list_admins())
+        except Exception as exc:  # noqa: BLE001 - an outage just hides the tester tools
+            logger.warning("Could not read beta testers: %s", exc)
+            return False
+
+    def allowed_on(self, email: str | None, origin: str | None) -> bool:
+        """Beta-tester accounts sign in on the test site only, never the live one."""
+        if not is_live_site(origin):
+            return True
+        return not self.is_beta_tester(email)
+
+    def people(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "email": record.email,
+                "role": "beta_tester",
+                "source": "granted",
+                "removable": True,
+                "granted_by": record.granted_by,
+                "granted_at": record.granted_at,
+            }
+            for record in self._store.list_admins()
+        ]
+
+    def grant(self, email: str, *, granted_by: str) -> dict[str, Any]:
+        address = normalize_email(email)
+        if not address or "@" not in address:
+            raise AdminAccessError("That does not look like an email address.")
+        if any(record.email == address for record in self._store.list_admins()):
+            raise AdminAccessError(f"{address} is already a beta tester.")
+
+        lookup = self._accounts.find(address)
+        if not lookup.found:
+            if not lookup.checkable:
+                raise AdminAccessError(
+                    "We could not check whether that email has an account, so we have not "
+                    "changed anything. Please try again in a moment.",
+                    status_code=503,
+                )
+            raise AdminAccessError(
+                f"We could not find an account for {address}. They need an account on the "
+                "chatbot before they can be a beta tester."
+            )
+
+        record = AdminRecord(email=address, granted_by=normalize_email(granted_by))
+        self._store.add_admin(record)
+        return {
+            "email": record.email,
+            "role": "beta_tester",
+            "account_type": lookup.account_type,
+            "granted_by": record.granted_by,
+            "granted_at": record.granted_at,
+        }
+
+    def revoke(self, email: str) -> None:
+        address = normalize_email(email)
+        if not self._store.remove_admin(address):
+            raise AdminAccessError(f"{address} is not a beta tester.", status_code=404)
+
+
+def build_beta_tester_registry_from_env(member_directory: Any | None = None) -> BetaTesterRegistry:
+    return BetaTesterRegistry(
+        build_beta_tester_store_from_env(),
         accounts=AccountDirectory(member_directory=member_directory),
     )

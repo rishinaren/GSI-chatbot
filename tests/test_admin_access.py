@@ -189,3 +189,206 @@ class MemberDirectoryLookupTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Beta testers
+# ---------------------------------------------------------------------------
+
+from standards_rag.admin_access import (  # noqa: E402
+    BETA_TESTER_PARTITION,
+    BetaTesterRegistry,
+    is_live_site,
+)
+
+LIVE = "https://main.d1new0h0uf5on.amplifyapp.com"
+TEST_SITE = "https://dev.d1new0h0uf5on.amplifyapp.com"
+
+
+def _testers(known: set[str] | None = None, *, checkable: bool = True) -> BetaTesterRegistry:
+    return BetaTesterRegistry(
+        InMemoryAdminStore(),
+        accounts=FakeAccounts(known or set(), checkable=checkable),
+    )
+
+
+class BetaTesterTests(unittest.TestCase):
+    def test_granting_an_existing_account_makes_them_a_tester(self) -> None:
+        testers = _testers({"tester@gatech.edu"})
+        self.assertFalse(testers.is_beta_tester("tester@gatech.edu"))
+
+        granted = testers.grant("Tester@GATECH.edu", granted_by="root@gsi.org")
+        self.assertEqual(granted["email"], "tester@gatech.edu")
+        self.assertEqual(granted["role"], "beta_tester")
+        self.assertTrue(testers.is_beta_tester(" TESTER@gatech.edu "))
+
+    @mock.patch.dict("os.environ", {"GSI_ADMIN_EMAILS": "root@gsi.org"})
+    def test_a_tester_is_not_an_admin(self) -> None:
+        admins = _registry({"tester@gatech.edu"})
+        testers = BetaTesterRegistry(InMemoryAdminStore(), accounts=FakeAccounts({"tester@gatech.edu"}))
+        testers.grant("tester@gatech.edu", granted_by="root@gsi.org")
+        self.assertFalse(admins.is_admin("tester@gatech.edu"))
+        self.assertNotIn("tester@gatech.edu", [row["email"] for row in admins.people()])
+
+    def test_an_email_without_an_account_is_refused(self) -> None:
+        testers = _testers()
+        with self.assertRaises(AdminAccessError) as caught:
+            testers.grant("nobody@gatech.edu", granted_by="root@gsi.org")
+        self.assertEqual(caught.exception.status_code, 400)
+        self.assertFalse(testers.is_beta_tester("nobody@gatech.edu"))
+
+    def test_a_failed_lookup_is_not_reported_as_a_missing_account(self) -> None:
+        testers = _testers(checkable=False)
+        with self.assertRaises(AdminAccessError) as caught:
+            testers.grant("tester@gatech.edu", granted_by="root@gsi.org")
+        self.assertEqual(caught.exception.status_code, 503)
+
+    def test_granting_twice_is_refused_clearly(self) -> None:
+        testers = _testers({"tester@gatech.edu"})
+        testers.grant("tester@gatech.edu", granted_by="root@gsi.org")
+        with self.assertRaises(AdminAccessError) as caught:
+            testers.grant("tester@gatech.edu", granted_by="root@gsi.org")
+        self.assertIn("already a beta tester", str(caught.exception))
+
+    def test_revoking_removes_the_role(self) -> None:
+        testers = _testers({"tester@gatech.edu"})
+        testers.grant("tester@gatech.edu", granted_by="root@gsi.org")
+        testers.revoke("tester@gatech.edu")
+        self.assertFalse(testers.is_beta_tester("tester@gatech.edu"))
+        with self.assertRaises(AdminAccessError) as caught:
+            testers.revoke("tester@gatech.edu")
+        self.assertEqual(caught.exception.status_code, 404)
+
+    def test_people_lists_testers_with_their_role(self) -> None:
+        testers = _testers({"a@gatech.edu", "b@gatech.edu"})
+        testers.grant("b@gatech.edu", granted_by="root@gsi.org")
+        testers.grant("a@gatech.edu", granted_by="root@gsi.org")
+        rows = testers.people()
+        self.assertEqual([row["email"] for row in rows], ["a@gatech.edu", "b@gatech.edu"])
+        self.assertTrue(all(row["role"] == "beta_tester" and row["removable"] for row in rows))
+        self.assertEqual(rows[0]["granted_by"], "root@gsi.org")
+
+    def test_a_storage_outage_reads_as_not_a_tester(self) -> None:
+        class BrokenStore(InMemoryAdminStore):
+            def list_admins(self):
+                raise RuntimeError("DynamoDB unavailable")
+
+        testers = BetaTesterRegistry(BrokenStore(), accounts=FakeAccounts(set()))
+        self.assertFalse(testers.is_beta_tester("tester@gatech.edu"))
+
+    def test_tester_rows_live_in_their_own_partition(self) -> None:
+        item = AdminRecord(email="tester@gatech.edu").to_item(
+            partition=BETA_TESTER_PARTITION, prefix="BETA#", record_type="beta_tester"
+        )
+        self.assertEqual(item["user_id"], "__beta_testers__")
+        self.assertEqual(item["conversation_id"], "BETA#tester@gatech.edu")
+        self.assertEqual(item["record_type"], "beta_tester")
+        # The admin default is unchanged.
+        self.assertEqual(AdminRecord(email="x@gsi.org").to_item()["user_id"], "__admins__")
+
+
+@mock.patch.dict("os.environ", {"LIVE_SITE_ORIGINS": ""}, clear=False)
+class TestSiteOnlyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.testers = _testers({"tester@gatech.edu"})
+        self.testers.grant("tester@gatech.edu", granted_by="root@gsi.org")
+
+    @mock.patch.dict("os.environ", {"LIVE_SITE_ORIGINS": LIVE})
+    def test_a_tester_cannot_sign_in_on_the_live_site(self) -> None:
+        self.assertFalse(self.testers.allowed_on("tester@gatech.edu", LIVE))
+        self.assertFalse(self.testers.allowed_on("Tester@Gatech.edu", LIVE + "/"))
+
+    @mock.patch.dict("os.environ", {"LIVE_SITE_ORIGINS": LIVE})
+    def test_a_tester_can_sign_in_on_the_test_site_and_locally(self) -> None:
+        self.assertTrue(self.testers.allowed_on("tester@gatech.edu", TEST_SITE))
+        self.assertTrue(self.testers.allowed_on("tester@gatech.edu", "http://localhost:5173"))
+        self.assertTrue(self.testers.allowed_on("tester@gatech.edu", None))
+
+    @mock.patch.dict("os.environ", {"LIVE_SITE_ORIGINS": LIVE})
+    def test_everyone_else_is_unaffected_on_the_live_site(self) -> None:
+        self.assertTrue(self.testers.allowed_on("member@gsi.org", LIVE))
+
+    def test_the_default_live_site_is_main(self) -> None:
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertTrue(is_live_site(LIVE))
+            self.assertFalse(is_live_site(TEST_SITE))
+            self.assertFalse(is_live_site(""))
+
+
+try:  # The API checks need FastAPI's test client (httpx), which is optional.
+    from fastapi.testclient import TestClient  # noqa: E402
+
+    HAVE_TEST_CLIENT = True
+except Exception:  # pragma: no cover
+    HAVE_TEST_CLIENT = False
+
+
+@unittest.skipUnless(HAVE_TEST_CLIENT, "fastapi test client not installed")
+class AccessApiTests(unittest.TestCase):
+    ENV = {
+        "MEMBERSHIP_DEMO_MODE": "1",
+        "GSI_ADMIN_EMAILS": "member@gsi.org",
+        "LIVE_SITE_ORIGINS": LIVE,
+        "DYNAMODB_CONVERSATIONS_TABLE": "",
+        "USE_PINECONE": "0",
+        "AUTH_REQUIRED": "0",
+        "MEMBERSHIP_DEMO_MEMBERS": '[{"email": "tester@gsi.org", "password": "tester-pass-1"}]',
+    }
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict("os.environ", self.ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        from standards_rag.api import create_app
+        from standards_rag.retrieval import InMemoryStandardsStore
+
+        self.client = TestClient(create_app(InMemoryStandardsStore(), InMemoryStandardsStore()))
+        token = self._login("member@gsi.org", "member1234")["access_token"]
+        self.admin = {"Authorization": f"Bearer {token}"}
+
+    def _login(self, email: str, password: str, origin: str = TEST_SITE):
+        response = self.client.post(
+            "/auth/member/login",
+            json={"email": email, "password": password},
+            headers={"Origin": origin},
+        )
+        return response.json() if response.status_code == 200 else response
+
+    def test_an_admin_can_make_someone_a_tester_and_see_them_listed(self) -> None:
+        granted = self.client.post(
+            "/admin/people", json={"email": "tester@gsi.org", "role": "beta_tester"}, headers=self.admin
+        )
+        self.assertEqual(granted.status_code, 200, granted.text)
+        listing = self.client.get("/admin/people", headers=self.admin).json()
+        self.assertEqual([row["email"] for row in listing["beta_testers"]], ["tester@gsi.org"])
+        self.assertNotIn("tester@gsi.org", [row["email"] for row in listing["people"]])
+
+        tester_token = self._login("tester@gsi.org", "tester-pass-1")["access_token"]
+        config = self.client.get(
+            "/admin/config", headers={"Authorization": f"Bearer {tester_token}"}
+        ).json()
+        self.assertTrue(config["is_beta_tester"])
+        self.assertFalse(config["is_admin"])
+
+        removed = self.client.delete(
+            "/admin/people/tester%40gsi.org?role=beta_tester", headers=self.admin
+        )
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(self.client.get("/admin/people", headers=self.admin).json()["beta_testers"], [])
+
+    def test_a_tester_is_turned_away_on_the_live_site_only(self) -> None:
+        self.client.post(
+            "/admin/people", json={"email": "tester@gsi.org", "role": "beta_tester"}, headers=self.admin
+        )
+        refused = self._login("tester@gsi.org", "tester-pass-1", origin=LIVE)
+        self.assertEqual(refused.status_code, 403)
+        self.assertIn("test site", refused.json()["detail"])
+        self.assertIn("access_token", self._login("tester@gsi.org", "tester-pass-1"))
+        # Admins and everyone else still sign in on the live site.
+        self.assertIn("access_token", self._login("member@gsi.org", "member1234", origin=LIVE))
+
+    def test_an_unknown_role_is_refused(self) -> None:
+        response = self.client.post(
+            "/admin/people", json={"email": "tester@gsi.org", "role": "owner"}, headers=self.admin
+        )
+        self.assertEqual(response.status_code, 400)

@@ -307,15 +307,19 @@ export function listLibraryPeople() {
   return request("/admin/people");
 }
 
-export function grantLibraryAccess(email) {
+// role is "admin" (manages the library) or "beta_tester" (uses the test site).
+export function grantLibraryAccess(email, role = "admin") {
   return request("/admin/people", {
     method: "POST",
-    body: JSON.stringify({ email }),
+    body: JSON.stringify({ email, role }),
   });
 }
 
-export function revokeLibraryAccess(email) {
-  return request(`/admin/people/${encodeURIComponent(email)}`, { method: "DELETE" });
+export function revokeLibraryAccess(email, role = "admin") {
+  return request(
+    `/admin/people/${encodeURIComponent(email)}?role=${encodeURIComponent(role)}`,
+    { method: "DELETE" },
+  );
 }
 
 export function getAdminFeedback() {

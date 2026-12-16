@@ -34,6 +34,7 @@ from standards_rag.env_bootstrap import (
 from standards_rag.admin_access import (
     AdminAccessError,
     build_admin_registry_from_env,
+    build_beta_tester_registry_from_env,
 )
 from standards_rag.admin_overview import build_overview, video_rows
 from standards_rag.attachments import (
@@ -196,6 +197,17 @@ def create_app(
 
     register_membership_validator(_membership_validator)
 
+    # Beta testers try the chatbot before release. Their accounts are for the test
+    # site only: dev and main share this API, so sign-in checks the browser origin.
+    beta_testers = build_beta_tester_registry_from_env(membership_service.member_directory)
+
+    def require_test_site(email: str, request: FastAPIRequest) -> None:
+        if not beta_testers.allowed_on(email, request.headers.get("origin")):
+            raise HTTPException(
+                status_code=403,
+                detail="This is a beta test account. Please sign in on the test site.",
+            )
+
     conversation_store = build_conversation_store_from_env()
     # A question's attachments live in this process only - never embedded, never
     # written to the corpus. See ``attachments`` for why.
@@ -258,36 +270,40 @@ def create_app(
         return membership_service.public_config()
 
     @app.post("/auth/member/login")
-    def member_login(payload: dict[str, Any]) -> dict[str, object]:
+    def member_login(payload: dict[str, Any], request: FastAPIRequest) -> dict[str, object]:
         """GSI members: validate against the member directory, no email code."""
         email = str(payload.get("email", "")).strip()
         password = str(payload.get("password", ""))
         if not email or not password:
             raise HTTPException(status_code=400, detail="email and password are required")
+        require_test_site(email, request)
         try:
             return membership_service.member_login(email, password)
         except MembershipError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     @app.post("/auth/subscriber/login")
-    def subscriber_login(payload: dict[str, Any]) -> dict[str, object]:
+    def subscriber_login(payload: dict[str, Any], request: FastAPIRequest) -> dict[str, object]:
         """Subscribers: verify password, then email a 2FA code (see /verify)."""
         email = str(payload.get("email", "")).strip()
         password = str(payload.get("password", ""))
         if not email or not password:
             raise HTTPException(status_code=400, detail="email and password are required")
+        # Before the password check, so no code is emailed from the live site.
+        require_test_site(email, request)
         try:
             return membership_service.subscriber_login_start(email, password)
         except MembershipError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     @app.post("/auth/subscriber/verify")
-    def subscriber_verify(payload: dict[str, Any]) -> dict[str, object]:
+    def subscriber_verify(payload: dict[str, Any], request: FastAPIRequest) -> dict[str, object]:
         """Subscribers: exchange the emailed code for a session token."""
         email = str(payload.get("email", "")).strip()
         code = str(payload.get("code", "")).strip()
         if not email or not code:
             raise HTTPException(status_code=400, detail="email and code are required")
+        require_test_site(email, request)
         try:
             return membership_service.subscriber_verify(email, code)
         except MembershipError as exc:
@@ -580,6 +596,7 @@ def create_app(
         user = effective_user(request)
         return {
             "is_admin": admins.is_admin(user.email),
+            "is_beta_tester": beta_testers.is_beta_tester(user.email),
             "email": user.email,
             "publishers": list(KNOWN_BODIES),
             "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
@@ -648,28 +665,48 @@ def create_app(
         except LibraryError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
+    def access_role(value: object) -> str:
+        role = str(value or "admin").strip().lower()
+        if role not in {"admin", "beta_tester"}:
+            raise HTTPException(status_code=400, detail="role must be admin or beta_tester")
+        return role
+
     @app.get("/admin/people")
     def admin_list_people(request: FastAPIRequest) -> dict[str, object]:
         user = require_admin(request)
-        return {"people": admins.people(), "you": user.email}
+        # Testers ride in their own key so an older client listing "people" as
+        # library managers never shows a tester among them.
+        return {
+            "people": admins.people(),
+            "beta_testers": beta_testers.people(),
+            "you": user.email,
+        }
 
     @app.post("/admin/people")
     def admin_grant_person(payload: dict[str, Any], request: FastAPIRequest) -> dict[str, object]:
-        """Give an existing account access to the library. Does not create accounts."""
+        """Give an existing account a role (admin by default). Does not create accounts."""
         user = require_admin(request)
         email = str(payload.get("email", "")).strip()
         if not email:
             raise HTTPException(status_code=400, detail="email is required")
+        role = access_role(payload.get("role"))
         try:
+            if role == "beta_tester":
+                return beta_testers.grant(email, granted_by=user.email)
             return admins.grant(email, granted_by=user.email)
         except AdminAccessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
     @app.delete("/admin/people/{email}")
-    def admin_revoke_person(email: str, request: FastAPIRequest) -> dict[str, bool]:
+    def admin_revoke_person(
+        email: str, request: FastAPIRequest, role: str = "admin"
+    ) -> dict[str, bool]:
         user = require_admin(request)
         try:
-            admins.revoke(unquote(email), revoked_by=user.email)
+            if access_role(role) == "beta_tester":
+                beta_testers.revoke(unquote(email))
+            else:
+                admins.revoke(unquote(email), revoked_by=user.email)
         except AdminAccessError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         return {"removed": True}
