@@ -7,10 +7,20 @@ import { PersonIcon, formatDate } from "./AdminIcons";
 // already belongs to a subscriber or GSI member, so the copy here sets that
 // expectation before someone types a colleague's address and expects an invite.
 
+const ROLES = [
+  { value: "admin", label: "Admin" },
+  { value: "beta_tester", label: "Beta tester" },
+];
+
+function roleLabel(role) {
+  return ROLES.find((entry) => entry.value === role)?.label ?? "Admin";
+}
+
 export default function AdminAccess({ head }) {
   const [people, setPeople] = useState([]);
   const [you, setYou] = useState("");
   const [email, setEmail] = useState("");
+  const [role, setRole] = useState("admin");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -24,7 +34,7 @@ export default function AdminAccess({ head }) {
     setLoading(true);
     try {
       const data = await listLibraryPeople();
-      setPeople(data.people ?? []);
+      setPeople([...(data.people ?? []), ...(data.beta_testers ?? [])]);
       setYou(data.you ?? "");
       setError("");
     } catch (loadError) {
@@ -42,8 +52,12 @@ export default function AdminAccess({ head }) {
     setError("");
     setNotice("");
     try {
-      const granted = await grantLibraryAccess(address);
-      setNotice(`${granted.email} can now manage the library.`);
+      const granted = await grantLibraryAccess(address, role);
+      setNotice(
+        role === "beta_tester"
+          ? `${granted.email} is now a beta tester.`
+          : `${granted.email} can now manage the library.`,
+      );
       setEmail("");
       await refresh();
     } catch (grantError) {
@@ -53,13 +67,17 @@ export default function AdminAccess({ head }) {
     }
   }
 
-  async function remove(address) {
+  async function remove(person) {
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      await revokeLibraryAccess(address);
-      setNotice(`${address} no longer has access.`);
+      await revokeLibraryAccess(person.email, person.role);
+      setNotice(
+        person.role === "beta_tester"
+          ? `${person.email} is no longer a beta tester.`
+          : `${person.email} no longer has access.`,
+      );
       await refresh();
     } catch (revokeError) {
       setError(revokeError instanceof Error ? revokeError.message : "Could not remove access.");
@@ -84,6 +102,19 @@ export default function AdminAccess({ head }) {
               aria-label="Email address"
               disabled={busy}
             />
+            <select
+              className="library-role-select"
+              value={role}
+              onChange={(event) => setRole(event.target.value)}
+              aria-label="Role"
+              disabled={busy}
+            >
+              {ROLES.map((entry) => (
+                <option key={entry.value} value={entry.value}>
+                  {entry.label}
+                </option>
+              ))}
+            </select>
             <button type="submit" className="library-primary" disabled={busy || !email.trim()}>
               {busy ? "Checking…" : "Give access"}
             </button>
@@ -98,19 +129,20 @@ export default function AdminAccess({ head }) {
       </Card>
 
       <Card
-        title="Who can manage this"
-        note="Anyone listed here can add documents the assistant will quote."
+        title="Who has access"
+        note="Admins manage the library. Beta testers use the test site."
       >
         <div className="library-people-list">
           {loading ? <p className="library-empty">Loading…</p> : null}
           {people.map((person) => (
-            <div key={person.email} className="library-person">
+            <div key={`${person.role}:${person.email}`} className="library-person">
               <span className="library-row-icon" aria-hidden="true">
                 <PersonIcon />
               </span>
               <div className="library-person-main">
                 <span className="library-person-email">
                   {person.email}
+                  <span className="library-pill">{roleLabel(person.role)}</span>
                   {person.email === you ? <span className="library-pill added">You</span> : null}
                 </span>
                 {person.source === "root" ? null : (
@@ -120,11 +152,11 @@ export default function AdminAccess({ head }) {
                   </p>
                 )}
               </div>
-              {person.removable && person.email !== you ? (
+              {person.removable && !(person.role !== "beta_tester" && person.email === you) ? (
                 <button
                   type="button"
                   className="library-remove"
-                  onClick={() => remove(person.email)}
+                  onClick={() => remove(person)}
                   disabled={busy}
                 >
                   Remove

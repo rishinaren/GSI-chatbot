@@ -52,7 +52,7 @@ const SECTIONS = [
     label: "Access",
     icon: PeopleIcon,
     title: "Access",
-    subtitle: "The people who can add and replace what the assistant reads.",
+    subtitle: "Who manages the library, and who is testing the chatbot.",
   },
 ];
 
